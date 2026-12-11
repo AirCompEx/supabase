@@ -8,7 +8,7 @@ Design: `docs/superpowers/specs/2026-12-11-multibase-design.md`.
 1. `node scripts/init-env.mjs` writes `.env` (gitignored, never overwritten) and prints the dashboard login **once**. Add `--realtime` to also run the shared Realtime service.
 2. Back up `MULTIBASE_MASTER_KEY` from `.env`: without it every project's stored secrets are unreadable.
 3. `docker compose up -d --build` starts `db`, `caddy`, `controlplane`, `storage` (and `realtime`). First start builds the template database; allow a minute.
-4. Open `http://studio.localhost` and log in with the printed username and password.
+4. Open `http://studio.localhost` and log in with the printed username and password. Lost the dashboard password? Run `node scripts/set-dashboard-password.mjs` (new random password shown once; `DASHBOARD_PASSWORD=<yours>` sets your own; `--dry-run` changes nothing).
 5. Each project is served at `http://<ref>.localhost` (`/auth/v1`, `/rest/v1`, `/storage/v1`, `/realtime/v1`); its keys are at `GET /api/projects/<ref>/keys`.
 6. `node scripts/test-e2e.mjs` runs the end-to-end suite (45 s measured; creates and deletes its own projects). Set `DASHBOARD_PASSWORD` to also test the dashboard login path.
 7. Stop with `docker compose down` (data is kept in volumes); `docker compose down -v` deletes everything.
@@ -26,7 +26,7 @@ Service flags are returned as the registry values (`off` / `shared`); errors are
 | `compose.yaml`, `caddy/Caddyfile` | the stack; Caddy's admin API is a unix socket on a volume shared only with the control plane |
 | `controlplane/` | TypeScript (Node 22, Fastify, `pg`), unit tests with vitest: `cd controlplane && npm ci && npm test` |
 | `db/` | SQL the control plane runs at start: template recipe, role hardening, registry table |
-| `scripts/` | `init-env.mjs`, `test-e2e.mjs` |
+| `scripts/` | `init-env.mjs`, `set-dashboard-password.mjs`, `test-e2e.mjs` |
 | `ui/` | static dashboard, served by the control plane behind Caddy |
 
 ## Measured vs not
