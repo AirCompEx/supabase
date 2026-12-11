@@ -1,6 +1,7 @@
 import { activeRoute, pausedRoute } from './caddy.js';
 import { projectHost } from './containers.js';
 import type { Provisioner } from './provision.js';
+import { PROJECT_ROLE_RE } from './roles.js';
 import { REF_RE } from './sql.js';
 
 const log = (msg: string): void => console.log(`[reconcile] ${msg}`);
@@ -16,10 +17,14 @@ export async function reconcile(p: Provisioner): Promise<void> {
   const rows = await registry.list();
   const known = new Set(rows.map((r) => r.ref));
 
+  // Routes first, before the slow per-project work below (tenant waits, container starts): after a restart the project containers
+  // are already running (restart: unless-stopped), so the address answers as soon as Caddy has its routes back.
+  await repairRoutes(p).catch((e: unknown) => console.error(`[reconcile] early routes: ${String(e)}`));
+
   const found = new Set<string>();
   const dbs = await db.admin.query<{ datname: string }>("SELECT datname FROM pg_database WHERE datname ~ '^app_[a-z]{10}$'");
   for (const r of dbs.rows) found.add(r.datname.slice(4));
-  const roles = await db.admin.query<{ rolname: string }>("SELECT rolname FROM pg_roles WHERE rolname ~ '^(auth|pgrst|stor|rt|fn|dash)_[a-z]{10}$'");
+  const roles = await db.admin.query<{ rolname: string }>("SELECT rolname FROM pg_roles WHERE rolname ~ '" + PROJECT_ROLE_RE + "'");
   for (const r of roles.rows) {
     const ref = refOf(r.rolname, /_([a-z]{10})$/);
     if (ref) found.add(ref);
@@ -32,7 +37,14 @@ export async function reconcile(p: Provisioner): Promise<void> {
   if (await storage.available()) for (const id of await storage.listTenants()) if (REF_RE.test(id)) found.add(id);
   if (cfg.realtimeEnabled && (await p.deps.realtime.available())) for (const id of await p.deps.realtime.listTenants()) if (REF_RE.test(id)) found.add(id);
 
-  const orphans = [...found].filter((ref) => !known.has(ref));
+  for (const ref of await p.deps.functionsStore.listProjects()) found.add(ref);
+  if (p.deps.pooler.enabled && (await p.deps.pooler.available())) {
+    // Supavisor has no list endpoint; its tenants live in its own metadata database
+    const tenants = await db.asAdmin('_supabase', (c) => c.query<{ external_id: string }>('SELECT external_id FROM _supavisor.tenants'));
+    for (const t of tenants.rows) if (REF_RE.test(t.external_id)) found.add(t.external_id);
+  }
+
+  const orphans =[...found].filter((ref) => !known.has(ref));
   if (rows.length === 0 && dbs.rowCount && dbs.rowCount > 0 && !cfg.prune) {
     log(`registry is empty but ${dbs.rowCount} app_* database(s) exist; removing nothing (set MULTIBASE_RECONCILE_PRUNE=1 to prune)`);
     return;
@@ -45,9 +57,15 @@ export async function reconcile(p: Provisioner): Promise<void> {
   for (const row of rows) {
     await p
       .locked(row.ref, async () => {
-        const current = await registry.get(row.ref);
+        let current = await registry.get(row.ref);
         if (!current) return;
-        const secrets = registry.secretsOf(current);
+        const secrets = await registry.backfillSecrets(current);
+        // projects made before the pooler existed get a shared tenant (their pool_ role is created by ensureRuntime)
+        if (current.pooler === 'off' && p.deps.pooler.enabled && (current.status === 'ACTIVE' || current.status === 'PAUSED')) {
+          await registry.setPooler(row.ref, 'shared');
+          current = { ...current, pooler: 'shared' };
+          log(`${row.ref} upgraded to pooler=shared`);
+        }
         switch (current.status) {
           case 'CREATING':
             log(`${row.ref} was mid-create: rolling back`);
@@ -75,9 +93,8 @@ export async function reconcile(p: Provisioner): Promise<void> {
             }
             break;
           case 'PAUSED':
-            await caddy.upsertRoute(pausedRoute(row.ref, projectHost(cfg, row.ref)));
-            await docker.stop(`auth-${row.ref}`);
-            await docker.stop(`rest-${row.ref}`);
+            if (current.pooler !== 'off') await p.ensureDatabase(current, secrets); // the pool_ role and pgbouncer CONNECT exist even while paused
+            await p.stopRuntime(current);
             break;
         }
       })
@@ -89,10 +106,16 @@ export async function reconcile(p: Provisioner): Promise<void> {
 export async function repairRoutes(p: Provisioner): Promise<void> {
   const { registry, caddy, cfg } = p.deps;
   const have = new Set(await caddy.routeIds());
+  const poolerUp = p.deps.pooler.enabled && (await p.deps.pooler.available());
   for (const row of await registry.list()) {
+    // an ACTIVE project must have its pooler tenant (e.g. Supavisor started after the control plane's first reconcile)
+    if (poolerUp && row.status === 'ACTIVE' && row.pooler !== 'off' && !(await p.deps.pooler.hasTenant(row.ref))) {
+      await p.locked(row.ref, () => p.ensurePoolerTenant(row)).catch((e: unknown) => console.error(`[routes] pooler tenant ${row.ref}: ${String(e)}`));
+      log(`restored pooler tenant for ${row.ref}`);
+    }
     if (have.has(`proj-${row.ref}`)) continue;
     if (row.status === 'ACTIVE') {
-      await caddy.upsertRoute(activeRoute({ ref: row.ref, host: projectHost(cfg, row.ref), storage: row.storage !== 'off', realtime: row.realtime !== 'off' }));
+      await caddy.upsertRoute(activeRoute({ ref: row.ref, host: projectHost(cfg, row.ref), storage: row.storage !== 'off', realtime: row.realtime !== 'off', functions: row.functions !== 'off' }));
       log(`restored route for ${row.ref}`);
     } else if (row.status === 'PAUSED') {
       await caddy.upsertRoute(pausedRoute(row.ref, projectHost(cfg, row.ref)));

@@ -55,14 +55,19 @@ export class StorageAdmin {
   }
 
   async registerTenant(t: TenantInput): Promise<void> {
-    if (await this.hasTenant(t.ref)) return;
+    if (await this.hasTenant(t.ref)) {
+      // tenants registered by an older release had image transformation off
+      const patched = await this.admin('PATCH', `/tenants/${t.ref}`, { features: { imageTransformation: { enabled: true } } });
+      if (patched.status !== 200 && patched.status !== 204) throw new Error(`storage update tenant ${t.ref} failed (${patched.status}): ${patched.body.slice(0, 300)}`);
+      return;
+    }
     const res = await this.admin('POST', `/tenants/${t.ref}`, {
       anonKey: t.anonKey,
       serviceKey: t.serviceKey,
       jwtSecret: t.jwtSecret,
       databaseUrl: t.databaseUrl,
       fileSizeLimit: 52428800,
-      features: { imageTransformation: { enabled: false } },
+      features: { imageTransformation: { enabled: true } },
     });
     if (res.status !== 201) throw new Error(`storage register tenant ${t.ref} failed (${res.status}): ${res.body.slice(0, 300)}`);
   }

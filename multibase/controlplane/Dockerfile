@@ -13,5 +13,6 @@ COPY --from=build /app/controlplane/node_modules ./node_modules
 COPY --from=build /app/controlplane/dist ./dist
 COPY controlplane/package.json ./
 COPY db /app/db
+COPY functions /app/functions
 # runs as root on purpose: it owns the Docker socket (spec 7)
 CMD ["node", "dist/index.js"]

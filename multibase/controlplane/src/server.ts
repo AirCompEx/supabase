@@ -5,6 +5,7 @@ import type { Config } from './config.js';
 import { safeEqual } from './crypto.js';
 import { eraseUser } from './erasure.js';
 import { projectHost } from './containers.js';
+import { FUNCTION_NAME_RE, MAX_FUNCTION_BYTES } from './functions.js';
 import { ConflictError, NotFoundError, type Provisioner, ValidationError } from './provision.js';
 import type { ProjectRow } from './registry.js';
 
@@ -71,6 +72,9 @@ export async function buildServer(p: Provisioner): Promise<FastifyInstance> {
     }
   });
 
+  // function source arrives as text/plain (or any other non-JSON type) and is kept as a string
+  app.addContentTypeParser('*', { parseAs: 'string' }, (_req, body, done) => done(null, body));
+
   app.get('/healthz', async () => ({ ok: true }));
 
   await app.register(
@@ -113,8 +117,52 @@ export async function buildServer(p: Provisioner): Promise<FastifyInstance> {
       });
 
       api.get('/projects/:ref/keys', { schema: { params: refParams } }, async (req) => {
-        const s = registry.secretsOf(await p.require((req.params as { ref: string }).ref));
-        return { anon_key: s.anon_key, service_role_key: s.service_role_key };
+        const row = await p.require((req.params as { ref: string }).ref);
+        const s = registry.secretsOf(row);
+        return {
+          anon_key: s.anon_key,
+          service_role_key: s.service_role_key,
+          // owner's apps connect through the shared pooler (transaction mode, loopback only): <role>.<ref> selects the tenant
+          db_connection_string:
+            row.pooler === 'off' || !s.passwords.pool
+              ? null
+              : `postgres://pool_${row.ref}.${row.ref}:${encodeURIComponent(s.passwords.pool)}@${cfg.poolerPublicHost}:${cfg.poolerPublicPort}/app_${row.ref}`,
+        };
+      });
+
+      // Edge Functions: the body of PUT is the function's TypeScript source, as is (any content type but JSON)
+      const fnParams = {
+        type: 'object',
+        required: ['ref', 'name'],
+        properties: { ref: { type: 'string', pattern: '^[a-z]{10}$' }, name: { type: 'string', pattern: FUNCTION_NAME_RE.source } },
+      } as const;
+      const functionsRow = async (ref: string) => {
+        const row = await p.require(ref);
+        if (row.functions === 'off') throw new ConflictError('this project was created without Edge Functions');
+        return row;
+      };
+
+      api.get('/projects/:ref/functions', { schema: { params: refParams } }, async (req) => {
+        const row = await functionsRow((req.params as { ref: string }).ref);
+        return (await p.deps.functionsStore.list(row.ref)).map((f) => ({ ...f, url: `http://${projectHost(cfg, row.ref)}/functions/v1/${f.name}` }));
+      });
+
+      api.put('/projects/:ref/functions/:name', { schema: { params: fnParams }, bodyLimit: MAX_FUNCTION_BYTES + 1024 }, async (req, reply) => {
+        const { ref, name } = req.params as { ref: string; name: string };
+        if (name === 'main') throw new ValidationError('"main" is reserved for the router');
+        const source = typeof req.body === 'string' ? req.body : '';
+        if (source.trim() === '') return reply.code(400).send({ error: 'send the function source as the request body (content-type text/plain)', code: 'bad_request' });
+        const row = await functionsRow(ref);
+        if (row.status !== 'ACTIVE') throw new ConflictError(`project is ${row.status}; deploy needs an ACTIVE project`);
+        await p.deps.functionsStore.put(ref, name, source);
+        return { name, bytes: Buffer.byteLength(source), url: `http://${projectHost(cfg, ref)}/functions/v1/${name}` };
+      });
+
+      api.delete('/projects/:ref/functions/:name', { schema: { params: fnParams } }, async (req, reply) => {
+        const { ref, name } = req.params as { ref: string; name: string };
+        await functionsRow(ref);
+        if (!(await p.deps.functionsStore.remove(ref, name))) return reply.code(404).send({ error: `function ${name} not found`, code: 'not_found' });
+        return { name, deleted: true };
       });
 
       // owner-run by scripts/rotate-realtime-key.mjs after DB_ENC_KEY changes; idempotent

@@ -1,28 +1,65 @@
 # multibase
 
-Many isolated Supabase projects on one Postgres, with shared Storage (and optionally Realtime) and a small dashboard.
-Design: `docs/superpowers/specs/2026-12-11-multibase-design.md`.
+Many isolated Supabase projects on one Postgres, with shared Storage (+ image transformation), Supavisor pooler and (optionally) Realtime, per-project Edge Functions and a small dashboard.
+Design: `docs/superpowers/specs/2026-12-11-multibase-design.md`. Measurements: `docs/measurements.md`.
 
 ## Quick start (Windows 11, Docker Desktop, Git Bash or PowerShell)
 
-1. `node scripts/init-env.mjs` writes `.env` (gitignored, never overwritten) and prints the dashboard login **once**. Add `--realtime` to also run the shared Realtime service; it then also holds a random `REALTIME_DB_ENC_KEY` (16 characters, Realtime's AES-128 key for the tenant database passwords it stores). Realtime refuses to start without it, there is no default.
+1. `node scripts/init-env.mjs` writes `.env` (gitignored) and prints the dashboard login **once**. On an existing `.env` it only appends keys added by newer releases (Supavisor secrets), never touching existing values. Add `--realtime` on a first run to also run the shared Realtime service; it then also holds a random `REALTIME_DB_ENC_KEY` (16 characters, Realtime's AES-128 key for the tenant database passwords it stores). Realtime refuses to start without it, there is no default.
 2. Back up `MULTIBASE_MASTER_KEY` from `.env`: without it every project's stored secrets are unreadable.
-3. `docker compose up -d --build` starts `db`, `caddy`, `controlplane`, `storage` (and `realtime`). First start builds the template database; allow a minute.
+3. `docker compose up -d --build` starts `db`, `caddy`, `controlplane`, `storage`, `imgproxy`, `supavisor` (and `realtime`). First start builds the template database; allow a minute.
 4. Open `http://studio.localhost` and log in with the printed username and password. Lost the dashboard password? Run `node scripts/set-dashboard-password.mjs` (new random password shown once; `DASHBOARD_PASSWORD=<yours>` sets your own; `--dry-run` changes nothing).
-5. Each project is served at `http://<ref>.localhost` (`/auth/v1`, `/rest/v1`, `/storage/v1`, `/realtime/v1`); its keys are at `GET /api/projects/<ref>/keys`.
-6. `node scripts/test-e2e.mjs` runs the end-to-end suite (45 s measured; creates and deletes its own projects). Set `DASHBOARD_PASSWORD` to also test the dashboard login path.
-7. Stop with `docker compose down` (data is kept in volumes); `docker compose down -v` deletes everything.
+5. Each project is served at `http://<ref>.localhost` (`/auth/v1`, `/rest/v1`, `/storage/v1`, `/realtime/v1`, `/functions/v1`); its keys and database connection string are at `GET /api/projects/<ref>/keys`.
+6. `node scripts/test-e2e.mjs` runs the end-to-end suite (about 4 minutes; creates and deletes its own projects). Set `DASHBOARD_PASSWORD` to also test the dashboard login path. `--recovery` adds the destructive restart test (compose down/up, then `docker restart` of every multibase container).
+7. `node scripts/load-check.mjs` runs the basic load check (2 temporary projects). Stop with `docker compose down` (data is kept in volumes); `docker compose down -v` deletes everything.
 
-## Upgrading an existing install (made before `REALTIME_DB_ENC_KEY`)
+## Upgrading an existing install
 
-Those installs ran Realtime on its public stock encryption key. Run `node scripts/rotate-realtime-key.mjs` once (after pulling): it appends a random key to `.env` only if none is there, rebuilds the control plane, recreates Realtime, and has the control plane re-register every `realtime=shared` project's tenant so the stored settings are re-encrypted. Safe to run twice; `--dry-run` changes nothing; it prints no secret.
-Until it has run, `docker compose` works but the `realtime` container exits with a message. Do not change the key by hand afterwards without running the script again (the old tenant settings become unreadable).
+- Made before `REALTIME_DB_ENC_KEY`: run `node scripts/rotate-realtime-key.mjs` once (it appends a random key to `.env` only if none is there, rebuilds the control plane, recreates Realtime, and has the control plane re-register every `realtime=shared` project's tenant). Safe to run twice; `--dry-run` changes nothing; it prints no secret. Do not change the key by hand afterwards without running the script again.
+- Made before the pooler / functions release: `node scripts/init-env.mjs` (adds the four `SUPAVISOR_*` keys), then `docker compose up -d --build`. On start the control plane gives every existing ACTIVE/PAUSED project `pooler=shared` (its `pool_<ref>` role and tenant), turns image transformation on for existing Storage tenants, and recreates `auth-`/`rest-` containers whose definition changed (label `multibase.spec`; one short restart per project, data is untouched).
 
 ## API (behind Caddy basic auth at `studio.localhost/api/*`; bearer token injected by Caddy)
 
-`POST /api/projects` `{name, realtime, storage, functions}` returns 202 and runs the create sequence in the background; poll `GET /api/projects/:ref` until `ACTIVE`.
-Also `GET /api/projects`, `DELETE /api/projects/:ref`, `POST /api/projects/:ref/pause|resume`, `GET /api/projects/:ref/health|keys`, `DELETE /api/projects/:ref/users/:userId` (per-user erasure), `POST /api/realtime/reregister` (used by `rotate-realtime-key.mjs`).
-Service flags are returned as the registry values (`off` / `shared`); errors are `{error: "<message>", code}`.
+- `POST /api/projects` `{name, realtime, storage, functions}` returns 202 and runs the create sequence in the background; poll `GET /api/projects/:ref` until `ACTIVE`. `functions: true` gives the project an Edge Functions container.
+- `GET /api/projects`, `DELETE /api/projects/:ref`, `POST /api/projects/:ref/pause|resume`, `GET /api/projects/:ref/health`, `DELETE /api/projects/:ref/users/:userId` (per-user erasure), `POST /api/realtime/reregister` (used by `rotate-realtime-key.mjs`).
+- `GET /api/projects/:ref/keys` returns `anon_key`, `service_role_key` and `db_connection_string` (pooler login, below).
+- Edge Functions (project must have `functions: true`): `PUT /api/projects/:ref/functions/:name` (body = the TypeScript source, content-type `text/plain`), `GET /api/projects/:ref/functions`, `DELETE /api/projects/:ref/functions/:name`.
+- Health (`/health`) lists `database, auth, rest, realtime, storage, functions, pooler`; `pooler` is a real query through Supavisor as the project's own role. Service flags are the registry values (`off` / `shared` / `dedicated`); errors are `{error: "<message>", code}`.
+
+## Database access through the pooler (Supavisor, shared)
+
+- One Supavisor, one tenant per project (`external_id` = ref, created by the control plane, removed on pause/delete). Transaction mode on **`127.0.0.1:6543` only**; Supavisor's admin API (`:4000`) is not published and not on `multibase-apps`.
+- Connection string (from `keys`): `postgres://pool_<ref>.<ref>:<password>@127.0.0.1:6543/app_<ref>`. The user is `<role>.<ref>` (the part after the dot selects the tenant), the database is `app_<ref>`.
+- **The owner's apps log in as `pool_<ref>`**: a per-project role (member of `service_role` only, so it bypasses RLS like the service key; may create objects in `public`; default privileges mirror stock Supabase so PostgREST sees what it creates). Its password is random, stored encrypted in the registry, exposed only by `keys`.
+- Isolation, tested: `pool_A` through A's tenant on `app_B` and through B's tenant on `app_B` are refused by Postgres (`CONNECT` is granted per project database); `pool_A` is not a superuser and has no path to `postgres`. Supavisor connects to the database named by the client as the same role, so tenant choice is not a security boundary; Postgres' per-database `CONNECT` is.
+- From a container, `host.docker.internal:6543` works on Docker Desktop. A project is not reachable through the pooler while paused.
+- Session-mode / prepared statements: transaction mode does not support session state or named prepared statements across transactions; use the direct roles via `docker exec` for migrations that need them, or disable prepared statements in the driver.
+
+## Edge Functions (per project)
+
+- `functions-<ref>`: `edge-runtime` v1.79.1 on `multibase-apps`, 512 MiB limit, DB role `fn_<ref>` (member of `service_role` only, `SUPABASE_DB_URL`), the project's own `JWT_SECRET`, `SUPABASE_URL=http://<ref>.localhost` (reachable from inside via a host-gateway entry), anon and service keys in env. Source lives in the `functions-data` volume, one sub-directory per project mounted read-only into only that project's container.
+- Routed at `http://<ref>.localhost/functions/v1/<name>`. The router (`functions/main/index.ts`) requires a JWT signed with that project's secret (`apikey` or `Authorization: Bearer`); another project's key gets 401. A fresh worker serves every request, so a redeploy is live at once.
+- Imports from `npm:` / `jsr:` need network access from the container (not used by the tested hello function).
+
+## CORS (browser apps on other origins)
+
+- Policy: **`Access-Control-Allow-Origin: *`, no credentials**, set once by Caddy for every path of a project (auth, rest, storage, functions, realtime HTTP) and replacing whatever the upstream sent, so there is never a doubled header and a function's own `*`/origin header is overridden. Preflights are answered by Caddy (204) and echo the requested headers (`apikey`, `authorization`, `x-client-info`, `content-profile`, `accept-profile`, `prefer`, `range`, `x-upsert`, tus headers, ...), methods `GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS`, max-age 1 day. Error responses carry the headers too, so browsers can read them.
+- Why `*` and not reflect-origin: apps authenticate with `Authorization`/`apikey` headers, never cookies, so reflecting the origin adds nothing and cookie-based cross-origin sessions are deliberately unsupported. Realtime's WebSocket upgrade accepts a foreign `Origin`.
+
+## Limits
+
+| Limit | Value |
+|---|---|
+| Postgres `max_connections` | 300 (10 reserved for superusers) |
+| Per-project session caps (role `CONNECTION LIMIT`) | auth 8, pgrst 10, stor 10, rt 12, fn 4, pool 10 |
+| Pool sizes | GoTrue 6 (idle 2), PostgREST 5, Supavisor 8 per project (+2 manager), 200 clients per tenant |
+| Memory limits | auth, rest 128 MiB each; functions 512 MiB |
+| Functions source | 512 KiB per function |
+
+## Recovery
+
+- Per-project containers have `restart: unless-stopped`; Caddy routes are re-pushed by the control plane within about 3 s of Caddy answering (and at once at control-plane start). Measured: after `docker compose down` + `up -d` every project answers in 11.5 s and is fully healthy in 15 s; after a `docker restart` of all 15 containers at once, 4.7 s / 7 s (see `docs/measurements.md`).
+- A real Windows reboot cannot be tested from here. Owner check, 3 steps: (1) make sure Docker Desktop starts at login (Settings > General); (2) reboot, wait for Docker Desktop to say "running", then `docker ps` should list `multibase-*` and the per-project containers without any `docker compose` call (all are `restart: unless-stopped`); (3) `node scripts/test-e2e.mjs` or open `http://<ref>.localhost/rest/v1/` for the demo project: it must answer within about a minute, with no manual step.
 
 ## Layout
 
@@ -30,12 +67,13 @@ Service flags are returned as the registry values (`off` / `shared`); errors are
 |---|---|
 | `compose.yaml`, `caddy/Caddyfile` | the stack; Caddy's admin API is a unix socket on a volume shared only with the control plane |
 | `controlplane/` | TypeScript (Node 22, Fastify, `pg`), unit tests with vitest: `cd controlplane && npm ci && npm test` |
+| `functions/main/` | the Edge Functions router copied into every functions project |
 | `db/` | SQL the control plane runs at start: template recipe, role hardening, registry table |
-| `scripts/` | `init-env.mjs`, `set-dashboard-password.mjs`, `rotate-realtime-key.mjs`, `test-e2e.mjs` |
+| `scripts/` | `init-env.mjs`, `set-dashboard-password.mjs`, `rotate-realtime-key.mjs`, `test-e2e.mjs`, `load-check.mjs` |
 | `ui/` | static dashboard, served by the control plane behind Caddy |
 
 ## Measured vs not
 
-Measured on the owner's PC (2026-12-11), by `scripts/test-e2e.mjs` and 32 unit tests: identity and data isolation between two projects, the role invariant (no SET/USAGE path to a superuser or another project's roles; only expected LOGIN roles), no superuser password in any project container, `multibase-apps` cannot reach the control plane, Storage admin or Caddy admin, Storage tenant isolation, Realtime broadcast and Postgres Changes per tenant (when enabled), pause 503 / resume, delete leaves nothing, per-user erasure, a control-plane kill in the middle of create ends clean. Idle memory of one project (auth + rest) was 11.6 MiB + 12.2 MiB with a 128 MiB limit each, and shared Realtime 263 MiB, Storage 105 MiB, db 196 MiB, control plane 32 MiB, Caddy 15 MiB.
+Measured on the owner's PC (2026-12-11/12), by `scripts/test-e2e.mjs` (24 checks) and 39 unit tests: identity and data isolation between two projects, the role invariant (no SET/USAGE path to a superuser or another project's roles; only expected LOGIN roles), no superuser password in any project container, `multibase-apps` cannot reach the control plane, Storage admin or Caddy admin, Storage tenant isolation, SQL through the pooler for two projects and A's pooler credentials refused on B, Edge Functions deploy/call/redeploy/delete with wrong-project and missing keys refused, image resize per tenant and no cross-tenant read, CORS preflight and actual requests on every service, Realtime broadcast and Postgres Changes per tenant (when enabled), pause 503 / resume (pooler tenant and functions container included), delete leaves nothing, per-user erasure, a control-plane kill in the middle of create ends clean, compose down/up and restart of every container recover unattended, and the load check (`docs/measurements.md`).
 
-Not measured or not built: 10 and 20 project scale (P4), behaviour under load, Windows reboot recovery, Supavisor (pooler is always `off`), Edge Functions (`functions: true` is refused with 422), imgproxy / image transformation, CORS rules for browser apps on other origins, the Studio patch series (P3), the `dash_<ref>` role, backups.
+Not measured or not built: 10 and 20 project scale (P4, skipped by the owner), a real Windows reboot, the Studio patch series (P3), the `dash_<ref>` role, backups, `npm:`/`jsr:` imports inside functions, behaviour with many more than 2 busy projects at once.

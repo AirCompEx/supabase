@@ -3,11 +3,13 @@ import { bootstrapDatabase } from './bootstrap.js';
 import { loadConfig } from './config.js';
 import { createDb } from './db.js';
 import { Docker } from './docker.js';
+import { FunctionsStore } from './functions.js';
 import { purgeAuditLogs } from './erasure.js';
 import { HealthChecker } from './health.js';
 import { sleep } from './http.js';
 import { Provisioner } from './provision.js';
 import { reconcile, repairRoutes } from './reconcile.js';
+import { PoolerAdmin } from './pooler.js';
 import { RealtimeAdmin } from './realtime.js';
 import { Registry } from './registry.js';
 import { buildServer } from './server.js';
@@ -21,8 +23,10 @@ async function main(): Promise<void> {
   const storage = new StorageAdmin(cfg.storageAdminKey, cfg.domain);
   const registry = new Registry(db, new Map([[cfg.masterKeyId, cfg.masterKey]]), cfg.masterKeyId);
   const realtime = new RealtimeAdmin(cfg.realtimeApiJwtSecret, cfg.domain);
-  const health = new HealthChecker(cfg, db, docker, storage, realtime);
-  const provisioner = new Provisioner({ cfg, db, registry, docker, caddy, storage, realtime, health });
+  const pooler = new PoolerAdmin(cfg.supavisorApiJwtSecret);
+  const functionsStore = new FunctionsStore(cfg.functionsDir, new URL('../../functions/main/index.ts', import.meta.url));
+  const health = new HealthChecker(cfg, db, docker, storage, realtime, pooler);
+  const provisioner = new Provisioner({ cfg, db, registry, docker, caddy, storage, realtime, pooler, functionsStore, health });
 
   await bootstrapDatabase(cfg, db);
   await registry.assertKeysKnown();
@@ -44,7 +48,19 @@ async function main(): Promise<void> {
     console.error(`[reconcile] failed: ${err instanceof Error ? err.stack : String(err)}`);
   }
 
-  setInterval(() => void repairRoutes(provisioner).catch((e: unknown) => console.error(`[routes] ${String(e)}`)), 30_000);
+  // every 3 s: a recreated Caddy has no admin-pushed routes, so they are put back within seconds (logged once per distinct error)
+  let lastRouteError = '';
+  setInterval(
+    () =>
+      void repairRoutes(provisioner)
+        .then(() => { lastRouteError = ''; })
+        .catch((e: unknown) => {
+          const msg = String(e);
+          if (msg !== lastRouteError) console.error(`[routes] ${msg}`);
+          lastRouteError = msg;
+        }),
+    3_000,
+  );
   setInterval(
     () => void registry.list().then((rows) => purgeAuditLogs(db, rows.filter((r) => r.status === 'ACTIVE').map((r) => r.ref))).catch((e: unknown) => console.error(`[audit] ${String(e)}`)),
     24 * 3600 * 1000,

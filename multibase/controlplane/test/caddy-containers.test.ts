@@ -47,7 +47,7 @@ describe('caddy routes (spec 5.4)', () => {
   const host = `${ref}.localhost`;
 
   it('carries an @id per project and strips the /auth/v1 and /rest/v1 prefixes', () => {
-    const route = activeRoute({ ref, host, storage: false, realtime: false });
+    const route = activeRoute({ ref, host, storage: false, realtime: false, functions: false });
     expect(route['@id']).toBe(`proj-${ref}`);
     const text = JSON.stringify(route);
     expect(text).toContain(`auth-${ref}:9999`);
@@ -58,7 +58,7 @@ describe('caddy routes (spec 5.4)', () => {
   });
 
   it('adds storage with X-Forwarded-Host taken from the matched host, and realtime only when enabled', () => {
-    const text = JSON.stringify(activeRoute({ ref, host, storage: true, realtime: true }));
+    const text = JSON.stringify(activeRoute({ ref, host, storage: true, realtime: true, functions: true }));
     expect(text).toContain('storage:5000');
     expect(text).toContain('"X-Forwarded-Host":["{http.request.host}"]');
     expect(text).toContain('realtime:4000');

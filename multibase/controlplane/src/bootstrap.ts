@@ -53,11 +53,14 @@ export async function bootstrapDatabase(cfg: Config, db: Db): Promise<void> {
 
   const cpExists = await exists(db, "SELECT 1 FROM pg_roles WHERE rolname = 'multibase_cp'");
   await db.admin.query(`${cpExists ? 'ALTER' : 'CREATE'} ROLE multibase_cp LOGIN PASSWORD ${lit(cfg.cpPassword)}`);
-  for (const name of ['multibase', 'multibase_storage']) {
+  // `_supabase` holds Supavisor's own metadata (schema _supavisor, created by its migrations), as stock
+  for (const name of ['multibase', 'multibase_storage', '_supabase']) {
     if (!(await exists(db, 'SELECT 1 FROM pg_database WHERE datname = $1', [name]))) {
       await db.admin.query(`CREATE DATABASE ${ident(name)} OWNER multibase_cp TEMPLATE template0`);
     }
   }
+
+  await db.asAdmin('_supabase', (c) => c.query('CREATE SCHEMA IF NOT EXISTS _supavisor AUTHORIZATION multibase_cp'));
 
   await buildTemplate(cfg, db);
 

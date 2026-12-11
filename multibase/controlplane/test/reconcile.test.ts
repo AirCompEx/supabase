@@ -19,6 +19,8 @@ function fakeProvisioner(opts: { rows: number; dbs: string[]; prune: boolean; co
       docker: { listProjectContainers: async () => (opts.containers ?? []).map((c) => ({ name: `auth-${c}`, project: c, running: true })) },
       caddy: { routeIds: async () => [] },
       storage: { available: async () => false, listTenants: async () => [] },
+      pooler: { enabled: false },
+      functionsStore: { listProjects: async () => [] },
     },
     locked: <T>(_ref: string, fn: () => Promise<T>) => fn(),
     removeOrphan,

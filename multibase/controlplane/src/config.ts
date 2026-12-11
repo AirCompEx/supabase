@@ -13,11 +13,17 @@ export interface Config {
   prune: boolean;
   realtimeEnabled: boolean;
   realtimeApiJwtSecret: string;
+  supavisorApiJwtSecret: string;
+  poolerPublicHost: string;
+  poolerPublicPort: number;
   uiDir: string;
   caddySocket: string;
   dockerSocket: string;
   authImage: string;
   restImage: string;
+  functionsImage: string;
+  functionsVolume: string;
+  functionsDir: string;
 }
 
 function required(env: NodeJS.ProcessEnv, name: string): string {
@@ -47,10 +53,16 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     prune: env['MULTIBASE_RECONCILE_PRUNE'] === '1',
     realtimeEnabled,
     realtimeApiJwtSecret: realtimeEnabled ? required(env, 'REALTIME_API_JWT_SECRET') : '',
+    supavisorApiJwtSecret: env['SUPAVISOR_API_JWT_SECRET'] ?? '',
+    poolerPublicHost: env['POOLER_PUBLIC_HOST'] ?? '127.0.0.1',
+    poolerPublicPort: Number(env['POOLER_PUBLIC_PORT'] ?? 6543),
     uiDir: env['UI_DIR'] ?? '/app/ui',
     caddySocket: env['CADDY_ADMIN_SOCKET'] ?? '/run/caddy-admin/admin.sock',
     dockerSocket: env['DOCKER_SOCKET'] ?? '/var/run/docker.sock',
     authImage: env['AUTH_IMAGE'] ?? 'public.ecr.aws/supabase/gotrue:v2.199.0',
     restImage: env['REST_IMAGE'] ?? 'postgrest/postgrest:v14.18',
+    functionsImage: env['FUNCTIONS_IMAGE'] ?? 'public.ecr.aws/supabase/edge-runtime:v1.79.1',
+    functionsVolume: env['FUNCTIONS_VOLUME'] ?? 'multibase_functions-data',
+    functionsDir: env['FUNCTIONS_DIR'] ?? '/functions-data',
   };
 }

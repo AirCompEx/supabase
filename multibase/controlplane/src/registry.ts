@@ -1,5 +1,5 @@
 import type { Db } from './db.js';
-import { type KeyRing, type ProjectSecrets, decryptSecrets, encryptSecrets, keyIdOf } from './crypto.js';
+import { type KeyRing, type ProjectSecrets, decryptSecrets, encryptSecrets, keyIdOf, randomHex } from './crypto.js';
 
 export type Status = 'CREATING' | 'ACTIVE' | 'PAUSING' | 'PAUSED' | 'RESUMING' | 'DELETING' | 'FAILED';
 export type Flag3 = 'off' | 'shared' | 'dedicated';
@@ -56,6 +56,19 @@ export class Registry {
 
   async setStatus(ref: string, status: Status): Promise<void> {
     await this.db.registry.query('UPDATE projects SET status = $2, updated_at = now() WHERE ref = $1', [ref, status]);
+  }
+
+  async setPooler(ref: string, pooler: 'off' | 'shared'): Promise<void> {
+    await this.db.registry.query('UPDATE projects SET pooler = $2, updated_at = now() WHERE ref = $1', [ref, pooler]);
+  }
+
+  // Rows sealed by an older release lack secrets added later (the pooler role's password): add them and re-seal.
+  async backfillSecrets(row: ProjectRow): Promise<ProjectSecrets> {
+    const s = this.secretsOf(row);
+    if (s.passwords.pool) return s;
+    const filled: ProjectSecrets = { ...s, passwords: { ...s.passwords, pool: randomHex(24) } };
+    await this.db.registry.query('UPDATE projects SET secrets = $2 WHERE ref = $1', [row.ref, encryptSecrets(this.keys, this.activeKeyId, filled)]);
+    return filled;
   }
 
   async remove(ref: string): Promise<void> {

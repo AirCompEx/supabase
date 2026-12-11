@@ -7,6 +7,11 @@ export interface ContainerSpec {
   labels: Record<string, string>;
   network: string;
   memoryBytes: number;
+  cmd?: string[];
+  // name:ip entries for the container's /etc/hosts ("host-gateway" is Docker's alias for the host)
+  extraHosts?: string[];
+  // a sub-directory of a named volume, mounted read-only
+  volumeMounts?: { volume: string; subpath: string; target: string }[];
 }
 
 export interface ContainerSummary {
@@ -51,6 +56,13 @@ export class Docker {
     return (await this.call('GET', `/containers/${encodeURIComponent(name)}/json`)).status === 200;
   }
 
+  // value of one label on a container, undefined when the container does not exist
+  async labelOf(name: string, label: string): Promise<string | undefined> {
+    const res = await this.call('GET', `/containers/${encodeURIComponent(name)}/json`);
+    if (res.status !== 200) return undefined;
+    return (parseJson(res.body) as { Config: { Labels: Record<string, string> | null } }).Config.Labels?.[label] ?? '';
+  }
+
   async isRunning(name: string): Promise<boolean> {
     const res = await this.call('GET', `/containers/${encodeURIComponent(name)}/json`);
     if (res.status !== 200) return false;
@@ -61,8 +73,13 @@ export class Docker {
     const res = await this.call('POST', `/containers/create?name=${encodeURIComponent(spec.name)}`, {
       Image: spec.image,
       Env: spec.env,
+      ...(spec.cmd ? { Cmd: spec.cmd } : {}),
       Labels: spec.labels,
       HostConfig: {
+        ...(spec.extraHosts ? { ExtraHosts: spec.extraHosts } : {}),
+        ...(spec.volumeMounts
+          ? { Mounts: spec.volumeMounts.map((m) => ({ Type: 'volume', Source: m.volume, Target: m.target, ReadOnly: true, VolumeOptions: { Subpath: m.subpath } })) }
+          : {}),
         NetworkMode: spec.network,
         Memory: spec.memoryBytes,
         MemorySwap: spec.memoryBytes,

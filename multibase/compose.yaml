@@ -13,6 +13,7 @@ volumes:
   storage-data:
   caddy-data:
   caddy-admin:
+  functions-data:
 
 x-logging: &logging
   driver: json-file
@@ -24,6 +25,9 @@ services:
   db:
     image: public.ecr.aws/supabase/postgres:17.12.0.006
     restart: unless-stopped
+    # connection budget (docs/measurements.md): per-role CONNECTION LIMITs cap one project, this pool is shared by all.
+    # 10 slots stay reserved for superusers, so the control plane can always connect to repair a saturated server.
+    command: ["postgres", "-D", "/etc/postgresql", "-c", "max_connections=300", "-c", "superuser_reserved_connections=10"]
     environment:
       POSTGRES_PASSWORD: ${DB_SUPERUSER_PASSWORD:?run node scripts/init-env.mjs first}
       POSTGRES_HOST: /var/run/postgresql
@@ -90,10 +94,12 @@ services:
       MULTIBASE_RECONCILE_PRUNE: ${MULTIBASE_RECONCILE_PRUNE:-0}
       REALTIME_ENABLED: ${REALTIME_ENABLED:-0}
       REALTIME_API_JWT_SECRET: ${REALTIME_API_JWT_SECRET:-}
+      SUPAVISOR_API_JWT_SECRET: ${SUPAVISOR_API_JWT_SECRET:-}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - caddy-admin:/run/caddy-admin
       - ./ui:/app/ui:ro
+      - functions-data:/functions-data
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 5s
@@ -103,11 +109,39 @@ services:
       - multibase-control
     logging: *logging
 
+  # Shared image transformation for every Storage tenant (stock imgproxy settings). Read-only view of the object volume;
+  # Storage decides which object a request may read (per tenant, after its own auth) and hands imgproxy that path.
+  imgproxy:
+    image: ghcr.io/imgproxy/imgproxy:v4.0.25
+    restart: unless-stopped
+    volumes:
+      - storage-data:/var/lib/storage:ro
+    environment:
+      IMGPROXY_BIND: ":5001"
+      IMGPROXY_LOCAL_FILESYSTEM_ROOT: /
+      IMGPROXY_USE_ETAG: "false"
+      IMGPROXY_AUTO_WEBP: "true"
+      IMGPROXY_JPEG_PROGRESSIVE: "true"
+      IMGPROXY_FORMAT_QUALITY: jpeg=80,avif=62,webp=80
+      IMGPROXY_MAX_SRC_RESOLUTION: "16.8"
+      IMGPROXY_MAX_SRC_FILE_SIZE: "52428800"
+      IMGPROXY_MAX_ANIMATION_FRAMES: "150"
+    healthcheck:
+      test: ["CMD", "imgproxy", "health"]
+      timeout: 5s
+      interval: 5s
+      retries: 3
+    networks:
+      - multibase-control
+    logging: *logging
+
   storage:
     image: public.ecr.aws/supabase/storage-api:v1.96.0
     restart: unless-stopped
     depends_on:
       controlplane:
+        condition: service_healthy
+      imgproxy:
         condition: service_healthy
     environment:
       IS_MULTITENANT: "true"
@@ -124,6 +158,8 @@ services:
       UPLOAD_FILE_SIZE_LIMIT: "52428800"
       REGION: local
       GLOBAL_S3_BUCKET: local
+      ENABLE_IMAGE_TRANSFORMATION: "true"
+      IMGPROXY_URL: http://imgproxy:5001
     volumes:
       - storage-data:/var/lib/storage
     healthcheck:
@@ -131,6 +167,39 @@ services:
       interval: 5s
       timeout: 5s
       retries: 30
+    networks:
+      - multibase-control
+    logging: *logging
+
+  # Shared Supavisor pooler: one tenant per project (external_id = ref), registered by the control plane. Transaction mode on 127.0.0.1:6543 only.
+  # Not on multibase-apps: its admin API (:4000) must stay out of project containers' reach (spec 7).
+  supavisor:
+    image: public.ecr.aws/supabase/supavisor:2.10.2
+    restart: unless-stopped
+    depends_on:
+      controlplane:
+        condition: service_healthy
+    environment:
+      PORT: "4000"
+      DATABASE_URL: ecto://multibase_cp:${MULTIBASE_CP_PASSWORD}@db:5432/_supabase
+      CLUSTER_POSTGRES: "true"
+      SECRET_KEY_BASE: ${SUPAVISOR_SECRET_KEY_BASE:?run node scripts/init-env.mjs}
+      VAULT_ENC_KEY: ${SUPAVISOR_VAULT_ENC_KEY:?run node scripts/init-env.mjs}
+      API_JWT_SECRET: ${SUPAVISOR_API_JWT_SECRET:?run node scripts/init-env.mjs}
+      METRICS_JWT_SECRET: ${SUPAVISOR_METRICS_JWT_SECRET:?run node scripts/init-env.mjs}
+      REGION: local
+      ERL_AFLAGS: -proto_dist inet_tcp
+      POOLER_POOL_MODE: transaction
+      DB_POOL_SIZE: "5"
+    command: ["/bin/sh", "-c", "/app/bin/migrate && /app/bin/server"]
+    ports:
+      - "127.0.0.1:6543:6543"
+    healthcheck:
+      test: ["CMD", "curl", "-sSfL", "--head", "-o", "/dev/null", "http://127.0.0.1:4000/api/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
     networks:
       - multibase-control
     logging: *logging

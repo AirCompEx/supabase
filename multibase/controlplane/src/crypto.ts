@@ -10,6 +10,7 @@ export interface ProjectSecrets {
     stor: string;
     rt: string;
     fn: string;
+    pool: string;
   };
 }
 
@@ -42,7 +43,7 @@ export function newProjectSecrets(nowSeconds = Math.floor(Date.now() / 1000)): P
     jwt_secret: jwt,
     anon_key: signJwt(jwt, { role: 'anon', iss: 'supabase', iat: nowSeconds, exp }),
     service_role_key: signJwt(jwt, { role: 'service_role', iss: 'supabase', iat: nowSeconds, exp }),
-    passwords: { auth: randomHex(24), pgrst: randomHex(24), stor: randomHex(24), rt: randomHex(24), fn: randomHex(24) },
+    passwords: { auth: randomHex(24), pgrst: randomHex(24), stor: randomHex(24), rt: randomHex(24), fn: randomHex(24), pool: randomHex(24) },
   };
 }
 

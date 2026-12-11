@@ -4,12 +4,14 @@ import type { Config } from './config.js';
 import { newProjectSecrets, randomHex, randomRef, type ProjectSecrets } from './crypto.js';
 import type { Db } from './db.js';
 import type { Docker } from './docker.js';
-import { authName, projectContainers, projectHost, restName } from './containers.js';
+import { authName, containersFor, functionsName, projectHost, restName, SPEC_LABEL, specStamp } from './containers.js';
 import type { HealthChecker } from './health.js';
 import { sleep } from './http.js';
 import type { ProjectRow, Registry } from './registry.js';
 import { allRoleNames, connectStatements, createRoleStatements, dbName, projectRoles } from './roles.js';
 import { ident, lit } from './sql.js';
+import type { FunctionsStore } from './functions.js';
+import type { PoolerAdmin } from './pooler.js';
 import type { RealtimeAdmin } from './realtime.js';
 import type { StorageAdmin } from './storage.js';
 
@@ -32,6 +34,8 @@ export interface Deps {
   caddy: CaddyAdmin;
   storage: StorageAdmin;
   realtime: RealtimeAdmin;
+  pooler: PoolerAdmin;
+  functionsStore: FunctionsStore;
   health: HealthChecker;
 }
 
@@ -65,15 +69,14 @@ export class Provisioner {
   // ---- lifecycle entry points: set the transitional status synchronously, finish in the background ----
 
   async create(input: CreateInput): Promise<ProjectRow> {
-    if (input.functions) throw new ValidationError('functions are not implemented in this build');
     if (input.realtime && !this.deps.cfg.realtimeEnabled) throw new ValidationError('realtime is not running in this stack (REALTIME_ENABLED=0)');
     const row = await this.deps.registry.insert({
       ref: randomRef(),
       name: input.name,
       realtime: input.realtime ? 'shared' : 'off',
       storage: input.storage ? 'shared' : 'off',
-      functions: 'off',
-      pooler: 'off',
+      functions: input.functions ? 'dedicated' : 'off',
+      pooler: this.deps.pooler.enabled ? 'shared' : 'off',
       secrets: newProjectSecrets(),
     });
     this.background(row.ref, 'create', () => this.runCreate(row.ref));
@@ -161,11 +164,26 @@ export class Provisioner {
     await this.ensureContainers(row, secrets);
     if (row.storage !== 'off') await this.ensureStorageTenant(row, secrets);
     if (row.realtime !== 'off') await this.ensureRealtimeTenant(row, secrets);
+    if (row.pooler !== 'off') await this.ensurePoolerTenant(row);
     await this.deps.caddy.upsertRoute(activeRoute(this.target(row)));
   }
 
+  private serverVersion?: string;
+
+  // One Supavisor tenant per project, external_id = ref; clients log in as <pool_ref role>.<ref> (spec 5.5, README).
+  async ensurePoolerTenant(row: ProjectRow): Promise<void> {
+    const { pooler, db, cfg } = this.deps;
+    for (let i = 0; i < 60 && !(await pooler.available()); i++) await sleep(2000);
+    if (!(await pooler.available())) throw new Error('pooler (supavisor) is not reachable');
+    if (!this.serverVersion) {
+      const v = await db.admin.query<{ server_version: string }>('SHOW server_version');
+      this.serverVersion = (v.rows[0]?.server_version ?? '17').split(' ')[0] ?? '17';
+    }
+    await pooler.putTenant({ ref: row.ref, database: dbName(row.ref), pgbouncerPassword: cfg.pgbouncerPassword, serverVersion: this.serverVersion });
+  }
+
   private target(row: ProjectRow) {
-    return { ref: row.ref, host: projectHost(this.deps.cfg, row.ref), storage: row.storage !== 'off', realtime: row.realtime !== 'off' };
+    return { ref: row.ref, host: projectHost(this.deps.cfg, row.ref), storage: row.storage !== 'off', realtime: row.realtime !== 'off', functions: row.functions !== 'off' };
   }
 
   async ensureDatabase(row: ProjectRow, secrets: ProjectSecrets): Promise<void> {
@@ -200,7 +218,7 @@ export class Provisioner {
       throw new Error(`stock postgres database carries setting ${name}; the copy rule for it is not implemented`);
     }
 
-    const roles = projectRoles(ref, secrets, { storage: row.storage !== 'off', realtime: row.realtime !== 'off', functions: false });
+    const roles = projectRoles(ref, secrets, { storage: row.storage !== 'off', realtime: row.realtime !== 'off', functions: row.functions !== 'off', pooler: row.pooler !== 'off' });
     for (const role of roles) {
       const exists = ((await admin.query('SELECT 1 FROM pg_roles WHERE rolname = $1', [role.name])).rowCount ?? 0) > 0;
       const parentSettings = (
@@ -212,13 +230,33 @@ export class Provisioner {
       ).rows.map((r) => r.s);
       for (const stmt of createRoleStatements(role, exists, parentSettings)) await admin.query(stmt);
     }
-    for (const stmt of connectStatements(database, roles)) await admin.query(stmt);
+    for (const stmt of connectStatements(database, roles, row.pooler !== 'off' ? ['pgbouncer'] : [])) await admin.query(stmt);
+    if (row.pooler !== 'off') {
+      // the owner's migrations run as pool_<ref>: it may create objects in public, and gets the stock default privileges
+      // (what `postgres` has on this image) so PostgREST's roles see what it creates, still subject to RLS
+      const pool = ident(`pool_${ref}`);
+      await this.deps.db.asAdmin(database, async (c) => {
+        await c.query(`GRANT CREATE ON SCHEMA public TO ${pool}`);
+        for (const [obj, privs] of [['TABLES', 'ALL'], ['SEQUENCES', 'ALL'], ['FUNCTIONS', 'ALL']] as const) {
+          await c.query(`ALTER DEFAULT PRIVILEGES FOR ROLE ${pool} IN SCHEMA public GRANT ${privs} ON ${obj} TO anon, authenticated, service_role`);
+        }
+      });
+    }
   }
 
   async ensureContainers(row: ProjectRow, secrets: ProjectSecrets): Promise<void> {
-    for (const spec of projectContainers(this.deps.cfg, row.ref, secrets)) {
+    if (row.functions !== 'off') await this.deps.functionsStore.init(row.ref);
+    for (const spec of containersFor(this.deps.cfg, row.ref, secrets, row.functions !== 'off')) {
       await this.deps.docker.ensureImage(spec.image);
-      if (!(await this.deps.docker.exists(spec.name))) await this.deps.docker.create(spec);
+      // a container made from an older spec (new env, image or limits after an upgrade) is replaced; its data lives in the database
+      const stamp = specStamp(spec);
+      const have = await this.deps.docker.labelOf(spec.name, SPEC_LABEL);
+      if (have !== undefined && have !== stamp) {
+        log(`${spec.name}: spec changed, recreating`);
+        await this.deps.docker.remove(spec.name);
+      }
+      const labelled = { ...spec, labels: { ...spec.labels, [SPEC_LABEL]: stamp } };
+      if (!(await this.deps.docker.exists(spec.name))) await this.deps.docker.create(labelled);
       await this.deps.docker.start(spec.name);
     }
   }
@@ -302,6 +340,9 @@ export class Provisioner {
     await this.deps.caddy.upsertRoute(pausedRoute(row.ref, projectHost(this.deps.cfg, row.ref)));
     await this.deps.docker.stop(authName(row.ref));
     await this.deps.docker.stop(restName(row.ref));
+    await this.deps.docker.stop(functionsName(row.ref));
+    // a paused project is unreachable through the pooler too; resume registers the tenant again
+    if (this.deps.pooler.enabled && (await this.deps.pooler.available())) await this.deps.pooler.deleteTenant(row.ref);
   }
 
   async waitHealthy(row: ProjectRow, secrets: ProjectSecrets, timeoutMs: number): Promise<void> {
@@ -324,6 +365,8 @@ export class Provisioner {
     await this.deps.caddy.removeRoute(row.ref);
     await this.deps.docker.remove(authName(row.ref));
     await this.deps.docker.remove(restName(row.ref));
+    await this.deps.docker.remove(functionsName(row.ref));
+    await this.deps.functionsStore.removeProject(row.ref);
     if (row.storage !== 'off' && (await this.deps.storage.available())) {
       if (opts.purgeObjects && secrets && (await this.deps.storage.hasTenant(row.ref))) await this.deps.storage.purgeObjects(row.ref, secrets.service_role_key);
       await this.deps.storage.deleteTenant(row.ref);
@@ -331,6 +374,7 @@ export class Provisioner {
       throw new Error('storage service unavailable; cannot purge objects, will retry');
     }
     if (row.realtime !== 'off' && (await this.deps.realtime.available())) await this.deps.realtime.deleteTenant(row.ref);
+    if (row.pooler !== 'off' && (await this.deps.pooler.available())) await this.deps.pooler.deleteTenant(row.ref);
     await this.dropDatabaseAndRoles(row.ref);
   }
 
@@ -355,8 +399,11 @@ export class Provisioner {
     await this.deps.caddy.removeRoute(ref);
     await this.deps.docker.remove(authName(ref));
     await this.deps.docker.remove(restName(ref));
+    await this.deps.docker.remove(functionsName(ref));
+    await this.deps.functionsStore.removeProject(ref);
     if (await this.deps.storage.available()) await this.deps.storage.deleteTenant(ref);
     if (this.deps.cfg.realtimeEnabled && (await this.deps.realtime.available())) await this.deps.realtime.deleteTenant(ref);
+    if (await this.deps.pooler.available()) await this.deps.pooler.deleteTenant(ref);
     await this.dropDatabaseAndRoles(ref);
   }
 }

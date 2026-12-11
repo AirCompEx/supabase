@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { Config } from './config.js';
 import type { ProjectSecrets } from './crypto.js';
 import type { ContainerSpec } from './docker.js';
@@ -34,6 +35,9 @@ export function authSpec(cfg: Config, ref: string, s: ProjectSecrets): Container
       'GOTRUE_DISABLE_SIGNUP=false',
       'GOTRUE_EXTERNAL_EMAIL_ENABLED=true',
       'GOTRUE_MAILER_AUTOCONFIRM=true',
+      // bounded pool, below the auth_<ref> role's CONNECTION LIMIT (roles.ts): a burst queues inside GoTrue instead of failing "too many connections"
+      'GOTRUE_DB_MAX_POOL_SIZE=6',
+      'GOTRUE_DB_MAX_IDLE_POOL_SIZE=2',
     ],
   };
 }
@@ -59,3 +63,43 @@ export function restSpec(cfg: Config, ref: string, s: ProjectSecrets): Container
 }
 
 export const projectContainers = (cfg: Config, ref: string, s: ProjectSecrets): ContainerSpec[] => [authSpec(cfg, ref, s), restSpec(cfg, ref, s)];
+
+export const functionsName = (ref: string): string => `functions-${ref}`;
+
+// Edge Functions (spec 5.2): always a per-project container. Its source is the project's own sub-directory of the functions
+// volume (read-only here; the control plane is the only writer). It connects as fn_<ref> (service_role only), never postgres.
+export function functionsSpec(cfg: Config, ref: string, s: ProjectSecrets): ContainerSpec {
+  const host = projectHost(cfg, ref);
+  return {
+    name: functionsName(ref),
+    image: cfg.functionsImage,
+    network: APPS_NETWORK,
+    memoryBytes: 512 * 1024 * 1024,
+    labels: { 'multibase.project': ref, 'multibase.service': 'functions' },
+    cmd: ['start', '--main-service', '/home/deno/functions/main', '-p', '9000', '--user-worker-request-idle-timeout', '150000'],
+    // the project's public URL must work from inside the container: *.localhost would resolve to the container itself,
+    // so the name points at the host, where Caddy publishes port 80
+    extraHosts: [`${host}:host-gateway`],
+    volumeMounts: [{ volume: cfg.functionsVolume, subpath: ref, target: '/home/deno/functions' }],
+    env: [
+      'VERIFY_JWT=true',
+      `JWT_SECRET=${s.jwt_secret}`,
+      `SUPABASE_URL=http://${host}`,
+      `SUPABASE_ANON_KEY=${s.anon_key}`,
+      `SUPABASE_SERVICE_ROLE_KEY=${s.service_role_key}`,
+      `SUPABASE_DB_URL=${dbUrl(`fn_${ref}`, s.passwords.fn, ref)}`,
+    ],
+  };
+}
+
+// auth + rest always; functions when the project's flag says so
+export const containersFor = (cfg: Config, ref: string, s: ProjectSecrets, functions: boolean): ContainerSpec[] => [
+  ...projectContainers(cfg, ref, s),
+  ...(functions ? [functionsSpec(cfg, ref, s)] : []),
+];
+
+export const SPEC_LABEL = 'multibase.spec';
+
+// fingerprint of everything that defines a container, so reconcile can tell when an upgrade changed it
+export const specStamp = (spec: ContainerSpec): string =>
+  createHash('sha256').update(JSON.stringify([spec.image, spec.env, spec.cmd, spec.extraHosts, spec.volumeMounts, spec.memoryBytes, spec.network])).digest('hex').slice(0, 16);

@@ -20,7 +20,7 @@ describe('project roles (spec 5.5)', () => {
   it('grants the parent with INHERIT and SET and copies settings', () => {
     const [spec] = projectRoles(ref, newProjectSecrets(), { storage: false, realtime: false, functions: false });
     const stmts = createRoleStatements(spec!, false, ['search_path=auth', 'log_statement=none']);
-    expect(stmts[0]).toMatch(/^CREATE ROLE "auth_abcdefghij" LOGIN PASSWORD '/);
+    expect(stmts[0]).toMatch(/^CREATE ROLE "auth_abcdefghij" LOGIN CONNECTION LIMIT 8 PASSWORD '/);
     expect(stmts[1]).toBe('GRANT "supabase_auth_admin" TO "auth_abcdefghij" WITH INHERIT TRUE, SET TRUE');
     expect(stmts).toContain('ALTER ROLE "auth_abcdefghij" SET search_path TO auth');
     expect(stmts).toContain(`ALTER ROLE "auth_abcdefghij" SET log_statement TO 'none'`);
@@ -46,6 +46,21 @@ describe('project roles (spec 5.5)', () => {
 
   it('lists every role a project may own for deletion', () => {
     expect(allRoleNames(ref)).toContain(`stor_${ref}`);
+    expect(allRoleNames(ref)).toContain(`pool_${ref}`);
+  });
+
+  it('pool_ and fn_ roles are members of service_role only, never postgres, and every role has a connection cap', () => {
+    const roles = projectRoles(ref, newProjectSecrets(), { storage: true, realtime: true, functions: true, pooler: true });
+    const byName = Object.fromEntries(roles.map((r) => [r.name, r]));
+    expect(byName[`pool_${ref}`]?.parent).toBe('service_role');
+    expect(byName[`fn_${ref}`]?.parent).toBe('service_role');
+    for (const r of roles) expect(r.connLimit).toBeGreaterThan(0);
+  });
+
+  it('grants CONNECT to pgbouncer (auth_query) only when asked', () => {
+    const roles = projectRoles(ref, newProjectSecrets(), { storage: false, realtime: false, functions: false, pooler: true });
+    expect(connectStatements(`app_${ref}`, roles, ['pgbouncer'])).toContain(`GRANT CONNECT ON DATABASE "app_${ref}" TO "pgbouncer"`);
+    expect(connectStatements(`app_${ref}`, roles).join('\n')).not.toContain('pgbouncer');
   });
 
   it('refuses identifiers that could carry SQL', () => {

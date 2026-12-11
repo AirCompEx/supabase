@@ -5,6 +5,7 @@ export interface ServiceFlags {
   storage: boolean;
   realtime: boolean;
   functions: boolean;
+  pooler?: boolean;
 }
 
 export interface RoleSpec {
@@ -12,6 +13,8 @@ export interface RoleSpec {
   password: string;
   // stock role this project role is a member of (spec 5.5 table)
   parent: string;
+  // per-role cap on concurrent sessions, so N projects cannot exhaust max_connections (budget in docs/measurements.md)
+  connLimit: number;
   // Realtime's CDC reads the WAL
   replication?: boolean;
   // statements run after the grants, e.g. parameter privileges the migrations or the service need
@@ -22,24 +25,33 @@ export const dbName = (ref: string): string => `app_${ref}`;
 
 export function projectRoles(ref: string, secrets: ProjectSecrets, flags: ServiceFlags): RoleSpec[] {
   const roles: RoleSpec[] = [
-    { name: `auth_${ref}`, password: secrets.passwords.auth, parent: 'supabase_auth_admin' },
-    { name: `pgrst_${ref}`, password: secrets.passwords.pgrst, parent: 'authenticator' },
+    { name: `auth_${ref}`, password: secrets.passwords.auth, parent: 'supabase_auth_admin', connLimit: LIMITS.auth },
+    { name: `pgrst_${ref}`, password: secrets.passwords.pgrst, parent: 'authenticator', connLimit: LIMITS.pgrst },
   ];
-  if (flags.storage) roles.push({ name: `stor_${ref}`, password: secrets.passwords.stor, parent: 'supabase_storage_admin' });
+  if (flags.storage) roles.push({ name: `stor_${ref}`, password: secrets.passwords.stor, parent: 'supabase_storage_admin', connLimit: LIMITS.stor });
   if (flags.realtime) {
     roles.push({
       name: `rt_${ref}`,
       password: secrets.passwords.rt,
       parent: 'supabase_realtime_admin',
+      connLimit: LIMITS.rt,
       replication: true,
       after: [`GRANT SET ON PARAMETER log_min_messages TO ${ident(`rt_${ref}`)}`],
     });
   }
+  // Edge Functions: service_role only, never postgres (spec 5.5)
+  if (flags.functions) roles.push({ name: `fn_${ref}`, password: secrets.passwords.fn, parent: 'service_role', connLimit: LIMITS.fn });
+  // The owner's own apps, through the pooler: a project-scoped login with service_role's rights (server-side use; it bypasses RLS like the service key)
+  if (flags.pooler) roles.push({ name: `pool_${ref}`, password: secrets.passwords.pool, parent: 'service_role', connLimit: LIMITS.pool });
   return roles;
 }
 
+// Session caps per login role (budget: docs/measurements.md). PostgREST holds PGRST_DB_POOL=5 plus its schema-cache and health sessions.
+export const LIMITS = { auth: 8, pgrst: 10, stor: 10, rt: 12, fn: 4, pool: 10 } as const;
+
 // every login role a project can ever own, whatever its flags, used to drop them all
-export const allRoleNames = (ref: string): string[] => ['auth', 'pgrst', 'stor', 'rt', 'fn', 'dash'].map((p) => `${p}_${ref}`);
+export const allRoleNames = (ref: string): string[] => ['auth', 'pgrst', 'stor', 'rt', 'fn', 'dash', 'pool'].map((p) => `${p}_${ref}`);
+export const PROJECT_ROLE_RE = '^(auth|pgrst|stor|rt|fn|dash|pool)_[a-z]{10}$';
 
 // GUCs whose stored value is a list that must be written back verbatim, not as one quoted string
 const LIST_GUCS = new Set(['search_path', 'session_preload_libraries', 'local_preload_libraries', 'shared_preload_libraries', 'temp_tablespaces']);
@@ -61,7 +73,7 @@ export function settingStatement(role: string, entry: string): string {
 
 export function createRoleStatements(spec: RoleSpec, exists: boolean, parentSettings: string[]): string[] {
   const role = ident(spec.name);
-  const attrs = `LOGIN${spec.replication ? ' REPLICATION' : ''} PASSWORD ${lit(spec.password)}`;
+  const attrs = `LOGIN${spec.replication ? ' REPLICATION' : ''} CONNECTION LIMIT ${Math.trunc(spec.connLimit)} PASSWORD ${lit(spec.password)}`;
   return [
     exists ? `ALTER ROLE ${role} ${attrs}` : `CREATE ROLE ${role} ${attrs}`,
     `GRANT ${ident(spec.parent)} TO ${role} WITH INHERIT TRUE, SET TRUE`,
@@ -70,9 +82,10 @@ export function createRoleStatements(spec: RoleSpec, exists: boolean, parentSett
   ];
 }
 
-export function connectStatements(database: string, roles: RoleSpec[]): string[] {
+// `extra`: stock roles that need CONNECT too (pgbouncer, for Supavisor's auth_query, when the project has a pooler tenant)
+export function connectStatements(database: string, roles: RoleSpec[], extra: string[] = []): string[] {
   return [
     `REVOKE CONNECT ON DATABASE ${ident(database)} FROM PUBLIC`,
-    ...roles.map((r) => `GRANT CONNECT ON DATABASE ${ident(database)} TO ${ident(r.name)}`),
+    ...[...roles.map((r) => r.name), ...extra].map((name) => `GRANT CONNECT ON DATABASE ${ident(database)} TO ${ident(name)}`),
   ];
 }

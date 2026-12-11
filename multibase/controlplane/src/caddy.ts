@@ -13,6 +13,7 @@ export interface RouteTarget {
   host: string;
   storage: boolean;
   realtime: boolean;
+  functions: boolean;
 }
 
 export const routeId = (ref: string): string => `proj-${ref}`;
@@ -30,9 +31,41 @@ const prefixRoute = (prefix: string, handle: Record<string, unknown>[]): Record<
   handle,
 });
 
+// CORS policy (README): any origin ("*"), no credentials. Browser apps authenticate with Authorization/apikey headers, never cookies,
+// so "*" is as safe as reflecting the origin and matches the hosted platform. It is applied here, once, for every path of a project,
+// so GoTrue, PostgREST, Storage, Realtime's HTTP side and the functions router all answer the same way. A preflight is answered by
+// the gateway itself and echoes whatever headers the browser asks for (apikey, authorization, x-client-info, content-profile,
+// accept-profile, prefer, range, x-upsert, tus headers, ...). `set` replaces a value the upstream already sent, so nothing is doubled.
+const EXPOSE = 'Content-Range, Content-Length, Content-Type, ETag, Location, Preference-Applied, Retry-After, Upload-Offset, Upload-Length, Tus-Resumable, X-Supabase-Api-Version, sb-error-code, x-deno-execution-id, x-sb-error-code';
+const METHODS = 'GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS';
+
+const corsHandler = (): Record<string, unknown> => ({
+  handler: 'headers',
+  // deferred: applied when the response is written, i.e. after the proxy copied the upstream's own CORS headers, so `set` replaces them
+  response: { deferred: true, set: { 'Access-Control-Allow-Origin': ['*'], 'Access-Control-Expose-Headers': [EXPOSE] } },
+});
+
+const preflightRoute = (): Record<string, unknown> => ({
+  match: [{ method: ['OPTIONS'], header: { 'Access-Control-Request-Method': ['*'] } }],
+  handle: [
+    {
+      handler: 'static_response',
+      status_code: 204,
+      headers: {
+        'Access-Control-Allow-Origin': ['*'],
+        'Access-Control-Allow-Methods': [METHODS],
+        'Access-Control-Allow-Headers': ['{http.request.header.Access-Control-Request-Headers}'],
+        'Access-Control-Max-Age': ['86400'],
+        Vary: ['Access-Control-Request-Headers'],
+      },
+    },
+  ],
+});
+
 // Spec 5.4. Prefix routes first; anything else on the project host is 404.
 export function activeRoute(t: RouteTarget): CaddyRoute {
   const subroutes: Record<string, unknown>[] = [
+    preflightRoute(),
     prefixRoute('/auth/v1', [strip('/auth/v1'), proxy(`auth-${t.ref}:9999`)]),
     prefixRoute('/rest/v1', [strip('/rest/v1'), proxy(`rest-${t.ref}:3000`)]),
   ];
@@ -45,6 +78,7 @@ export function activeRoute(t: RouteTarget): CaddyRoute {
       ]),
     );
   }
+  if (t.functions) subroutes.push(prefixRoute('/functions/v1', [strip('/functions/v1'), proxy(`functions-${t.ref}:9000`)]));
   if (t.realtime) {
     subroutes.push({
       match: [{ path: ['/realtime/v1/*'] }],
@@ -55,7 +89,7 @@ export function activeRoute(t: RouteTarget): CaddyRoute {
   return {
     '@id': routeId(t.ref),
     match: [{ host: [t.host] }],
-    handle: [{ handler: 'subroute', routes: subroutes }],
+    handle: [corsHandler(), { handler: 'subroute', routes: subroutes }],
     terminal: true,
   };
 }

@@ -2,8 +2,9 @@
 // End-to-end test against the running stack (plain Node, no dependencies).
 // The control-plane API is called through `docker exec` into the controlplane container, so no secret is read or printed here;
 // the dashboard path (Caddy basic auth) is checked too when DASHBOARD_PASSWORD is set in the environment.
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
+import { request as httpRequest } from 'node:http';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -18,21 +19,24 @@ function docker(args, input) {
 const containerOf = (service) =>
   execFileSync('docker', ['ps', '-q', '--filter', `label=com.docker.compose.service=${service}`, '--filter', 'label=com.docker.compose.project=multibase'], { encoding: 'utf8' }).trim().split('\n')[0];
 
-const CP = containerOf('controlplane');
-const DB = containerOf('db');
-const STORAGE = containerOf('storage');
+const nameOf = (id) => (id ? docker(['inspect', '-f', '{{.Name}}', id]).out.replace(/^\//, '') : '');
+const RECOVERY = process.argv.includes('--recovery');
+const CP = nameOf(containerOf('controlplane'));
+const DB = nameOf(containerOf('db'));
+const STORAGE = nameOf(containerOf('storage'));
 if (!CP || !DB || !STORAGE) {
   console.error('stack is not running: docker compose up -d --build');
   process.exit(2);
 }
 
 const CP_SCRIPT = `
-const [m, p, b] = process.argv.slice(1);
-fetch('http://127.0.0.1:8080' + p, { method: m, headers: { authorization: 'Bearer ' + process.env.CONTROLPLANE_TOKEN, 'content-type': 'application/json' }, body: b || undefined })
+const [m, p, b, ct] = process.argv.slice(1);
+fetch('http://127.0.0.1:8080' + p, { method: m, headers: { authorization: 'Bearer ' + process.env.CONTROLPLANE_TOKEN, 'content-type': ct || 'application/json' }, body: b || undefined })
   .then(async (r) => { console.log(JSON.stringify({ status: r.status, body: await r.text() })); });`;
 
-function api(method, path, body) {
-  const r = docker(['exec', CP, 'node', '-e', CP_SCRIPT, method, path, body ? JSON.stringify(body) : ''], undefined);
+// rawBody: a string sent as is with that content type (function source); otherwise body is JSON
+function api(method, path, body, rawType) {
+  const r = docker(['exec', CP, 'node', '-e', CP_SCRIPT, method, path, rawType ? body : body ? JSON.stringify(body) : '', rawType ?? ''], undefined);
   if (r.code !== 0) throw new Error(`api call failed: ${r.err.slice(0, 200)}`);
   const parsed = JSON.parse(r.out);
   let json;
@@ -122,9 +126,26 @@ function wsSession(ref, apikey, trigger, waitMs = 9000) {
   });
 }
 
+// Runs psql from a throwaway container on multibase-control (reaches supavisor:6543). Credentials travel in the child's environment only.
+const DB_IMAGE = JSON.parse(docker(['inspect', DB]).out)[0].Config.Image;
+function psqlVia({ user, password, host = 'supavisor', port = 6543, database, sql, extra = [] }) {
+  const r = spawnSync(
+    'docker',
+    ['run', '--rm', ...extra, '--network', 'multibase-control', '-e', 'PGPASSWORD', '-e', 'PGCONNECT_TIMEOUT=10', DB_IMAGE, 'psql', '-h', host, '-p', String(port), '-U', user, '-d', database, '-Atqc', sql],
+    { encoding: 'utf8', env: { ...process.env, PGPASSWORD: password, MSYS_NO_PATHCONV: '1' } },
+  );
+  return { code: r.status, out: (r.stdout ?? '').trim(), err: (r.stderr ?? '').trim() };
+}
+function poolerLogin(ref) {
+  const cs = api('GET', `/api/projects/${ref}/keys`).json.db_connection_string;
+  must(typeof cs === 'string' && cs.length > 0, `keys of ${ref} carry no db_connection_string`);
+  const u = new URL(cs);
+  return { user: decodeURIComponent(u.username), password: decodeURIComponent(u.password), database: u.pathname.slice(1), publicHost: u.hostname, publicPort: Number(u.port), shape: `${u.protocol}//<user>:<pw>@${u.host}${u.pathname}` };
+}
+
 const created = [];
 async function createProject(name, flags) {
-  const r = api('POST', '/api/projects', { name, realtime: REALTIME, storage: true, functions: false, ...flags });
+  const r = api('POST', '/api/projects', { name, realtime: REALTIME, storage: true, functions: true, ...flags });
   eq(r.status, 202, 'POST /api/projects');
   const keys = ['ref', 'name', 'status', 'realtime', 'storage', 'functions', 'pooler', 'created_at', 'updated_at', 'url'];
   for (const k of keys) must(k in r.json, `project JSON lacks ${k}`);
@@ -165,12 +186,48 @@ try {
       await waitStatus(p.ref, 'ACTIVE', 240_000);
       const h = api('GET', `/api/projects/${p.ref}/health`).json;
       must(h.ok === true, `health not ok: ${JSON.stringify(h.services)}`);
-      for (const k of ['database', 'auth', 'rest', 'realtime', 'storage', 'functions']) must(typeof h.services[k]?.enabled === 'boolean' && 'detail' in h.services[k], `health.${k} shape`);
+      for (const k of ['database', 'auth', 'rest', 'realtime', 'storage', 'functions', 'pooler']) must(typeof h.services[k]?.enabled === 'boolean' && 'detail' in h.services[k], `health.${k} shape`);
       const k = api('GET', `/api/projects/${p.ref}/keys`).json;
       p.anon = k.anon_key;
       p.service = k.service_role_key;
     }
     return `${A.ref}, ${B.ref}`;
+  });
+
+  await check('pooler: shared tenant per project, SQL through Supavisor works for A and B, A credentials cannot reach B', async () => {
+    for (const p of [A, B]) {
+      eq(api('GET', `/api/projects/${p.ref}`).json.pooler, 'shared', `pooler flag of ${p.ref}`);
+      const h = api('GET', `/api/projects/${p.ref}/health`).json.services.pooler;
+      must(h.enabled === true && h.ok === true, `health.services.pooler: ${JSON.stringify(h)}`);
+    }
+    const la = poolerLogin(A.ref);
+    const lb = poolerLogin(B.ref);
+    eq(la.user, `pool_${A.ref}.${A.ref}`, 'pooler login user');
+    eq(la.database, `app_${A.ref}`, 'pooler login database');
+    eq(la.publicHost, '127.0.0.1', 'published host');
+    eq(la.publicPort, 6543, 'published port');
+    // the same string, through the published port on the host (the path the owner's apps use)
+    const viaHost = psqlVia({ ...la, host: 'host.docker.internal', extra: ['--add-host=host.docker.internal:host-gateway'], sql: 'select current_database()' });
+    eq(viaHost.out, `app_${A.ref}`, `query through the published 127.0.0.1:6543 port (${viaHost.err.slice(0, 150)})`);
+    const w = psqlVia({ ...la, sql: 'create table public.pooled_a(id int primary key, v text); insert into public.pooled_a values (1, \'via pooler\'); select v from public.pooled_a' });
+    must(w.out.endsWith('via pooler'), `write+read through pooler on A: ${w.err.slice(0, 200)} ${w.out}`);
+    const rb = psqlVia({ ...lb, sql: "select to_regclass('public.pooled_a') is null" });
+    eq(rb.out, 't', `B has no table of A (${rb.err.slice(0, 200)})`);
+    // A's role and password, aimed at B's database through A's tenant, and at B's tenant
+    const x1 = psqlVia({ ...la, database: `app_${B.ref}`, sql: 'select 1' });
+    must(x1.code !== 0 && /permission denied for database|CONNECT privilege|not allowed|rejected|not found|authentication/i.test(x1.err), `A creds -> app_B through A tenant: ${x1.err.slice(0, 200)}`);
+    const x2 = psqlVia({ ...la, user: `pool_${A.ref}.${B.ref}`, database: `app_${B.ref}`, sql: 'select 1' });
+    must(x2.code !== 0, `A creds on B's tenant must fail: ${x2.out}`);
+    // the database name is the client's choice (Supavisor connects to it as the same role), so tenant B plus A's own role still lands on app_A only
+    const x3 = psqlVia({ ...la, user: `pool_${A.ref}.${B.ref}`, sql: 'select current_database()' });
+    must(x3.code !== 0 || x3.out === `app_${A.ref}`, `A creds via B's tenant reached ${x3.out}`);
+    // not the superuser, not postgres
+    const who = psqlVia({ ...la, sql: "select rolsuper::text || ',' || pg_has_role(current_user, 'postgres', 'USAGE')::text from pg_roles where rolname = current_user" });
+    eq(who.out, 'false,false', 'pool role is neither superuser nor member of postgres');
+    // the transaction port is published on loopback only
+    const ports = docker(['port', containerOf('supavisor')]).out;
+    must(/6543\/tcp -> 127\.0\.0\.1:6543/.test(ports) && !/0\.0\.0\.0|::/.test(ports), `supavisor ports: ${ports}`);
+    return `login shape ${la.shape}; ${w.out.split('\n').length} rows round trip`;
   });
 
   await check('A: sign up a user via http://<ref>.localhost/auth/v1/signup', async () => {
@@ -200,14 +257,14 @@ try {
 
   await check('roles: no SET/USAGE path to a superuser or another project role; login-role list', async () => {
     const bad = psql('postgres', `select r.rolname || ' -> ' || s.rolname from pg_roles r, pg_roles s
-      where r.rolname ~ '^(auth|pgrst|stor|rt|fn|dash)_[a-z]{10}$'
-        and (s.rolsuper or (s.rolname ~ '^(auth|pgrst|stor|rt|fn|dash)_[a-z]{10}$' and right(s.rolname, 10) <> right(r.rolname, 10)))
+      where r.rolname ~ '^(auth|pgrst|stor|rt|fn|dash|pool)_[a-z]{10}$'
+        and (s.rolsuper or (s.rolname ~ '^(auth|pgrst|stor|rt|fn|dash|pool)_[a-z]{10}$' and right(s.rolname, 10) <> right(r.rolname, 10)))
         and (pg_has_role(r.oid, s.oid, 'SET') or pg_has_role(r.oid, s.oid, 'USAGE'))`);
     eq(bad, '', 'forbidden role paths');
     const n = Number(psql('postgres', "select count(*) from pg_roles where rolname ~ '^(auth|pgrst|stor)_[a-z]{10}$'"));
     must(n >= 6, `expected >= 6 project roles, found ${n}`);
     const logins = psql('postgres', 'select rolname from pg_roles where rolcanlogin order by 1').split('\n');
-    const stray = logins.filter((r) => !/^(auth|pgrst|stor|rt|fn)_[a-z]{10}$/.test(r) && !['supabase_admin', 'pgbouncer', 'multibase_cp'].includes(r));
+    const stray = logins.filter((r) => !/^(auth|pgrst|stor|rt|fn|pool)_[a-z]{10}$/.test(r) && !['supabase_admin', 'pgbouncer', 'multibase_cp'].includes(r));
     eq(stray.join(','), '', 'unexpected LOGIN roles');
     return `${n} project roles, ${logins.length} login roles`;
   });
@@ -253,6 +310,98 @@ try {
     return `${objectFiles} file(s) on disk`;
   });
 
+  await check('images: resize through Storage + imgproxy works for A; B cannot render or read A object', async () => {
+    const out = (await import('node:zlib')).deflateSync;
+    const crcTable = Array.from({ length: 256 }, (_, n) => { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; return c >>> 0; });
+    const crc = (buf) => { let c = 0xffffffff; for (const b of buf) c = crcTable[(c ^ b) & 0xff] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
+    const chunk = (type, data) => { const t = Buffer.from(type); const len = Buffer.alloc(4); len.writeUInt32BE(data.length); const c = Buffer.alloc(4); c.writeUInt32BE(crc(Buffer.concat([t, data]))); return Buffer.concat([len, t, data, c]); };
+    const W = 64, H = 48;
+    const ihdr = Buffer.alloc(13); ihdr.writeUInt32BE(W, 0); ihdr.writeUInt32BE(H, 4); ihdr[8] = 8; ihdr[9] = 2;
+    const raw = Buffer.alloc((W * 3 + 1) * H);
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) { const o = y * (W * 3 + 1) + 1 + x * 3; raw[o] = (x * 4) & 255; raw[o + 1] = (y * 5) & 255; raw[o + 2] = 128; }
+    const png = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk('IHDR', ihdr), chunk('IDAT', out(raw)), chunk('IEND', Buffer.alloc(0))]);
+    psql(`app_${A.ref}`, "create policy e2e_select on storage.objects for select to authenticated using (bucket_id = 'docs')");
+    const up = await fetch(url(A, '/storage/v1/object/docs/pic.png'), { method: 'POST', headers: { authorization: `Bearer ${A.token}`, 'content-type': 'image/png' }, body: png });
+    eq(up.status, 200, `png upload (${(await up.text()).slice(0, 120)})`);
+    const render = await fetch(url(A, '/storage/v1/render/image/authenticated/docs/pic.png?width=16&height=12&resize=fill'), { headers: { authorization: `Bearer ${A.token}` } });
+    eq(render.status, 200, 'render status');
+    const body = Buffer.from(await render.arrayBuffer());
+    must(body.subarray(1, 4).toString() === 'PNG', `rendered body is not a PNG (${render.headers.get('content-type')})`);
+    eq(`${body.readUInt32BE(16)}x${body.readUInt32BE(20)}`, '16x12', 'rendered size (source is 64x48)');
+    const crossRender = await fetch(url(B, '/storage/v1/render/image/authenticated/docs/pic.png?width=16'), { headers: { authorization: `Bearer ${A.token}` } });
+    must(crossRender.status >= 400, `A token rendered through B (${crossRender.status})`);
+    const crossB = await fetch(url(B, '/storage/v1/render/image/authenticated/docs/pic.png?width=16'), { headers: { authorization: `Bearer ${B.service}` } });
+    must(crossB.status >= 400 && !String(crossB.headers.get('content-type')).startsWith('image/'), `B service key got A's image (${crossB.status})`);
+    return `64x48 -> 16x12 for A; through B: ${crossRender.status} / ${crossB.status}`;
+  });
+
+  await check('cors: preflight + actual requests from http://localhost:3000 on auth, rest, storage, functions (+ realtime upgrade) are allowed', async () => {
+    const ORIGIN = 'http://localhost:3000';
+    const wantHeaders = ['apikey', 'authorization', 'x-client-info', 'content-type', 'content-profile', 'accept-profile', 'prefer', 'range', 'x-upsert', 'x-supabase-api-version'];
+    const paths = { auth: ['POST', '/auth/v1/signup'], rest: ['PATCH', '/rest/v1/some_table'], storage: ['POST', '/storage/v1/object/docs/x.txt'], functions: ['POST', '/functions/v1/hello'], realtime: ['GET', '/realtime/v1/websocket'] };
+    for (const [svc, [method, path]] of Object.entries(paths)) {
+      const r = await fetch(url(A, path), { method: 'OPTIONS', headers: { origin: ORIGIN, 'access-control-request-method': method, 'access-control-request-headers': wantHeaders.join(', ') } });
+      eq(r.status, 204, `preflight ${svc}`);
+      eq(r.headers.get('access-control-allow-origin'), '*', `preflight ${svc} allow-origin`);
+      const allowed = (r.headers.get('access-control-allow-headers') ?? '').toLowerCase();
+      for (const h of wantHeaders) must(allowed.includes(h), `preflight ${svc}: ${h} not allowed (${allowed})`);
+      must((r.headers.get('access-control-allow-methods') ?? '').includes(method), `preflight ${svc}: ${method} not allowed`);
+    }
+    const actual = {
+      'auth settings': await fetch(url(A, '/auth/v1/settings'), { headers: { origin: ORIGIN, apikey: A.anon } }),
+      'rest ok': await fetch(url(A, '/rest/v1/'), { headers: { origin: ORIGIN, apikey: A.anon, authorization: `Bearer ${A.anon}` } }),
+      'rest 401': await fetch(url(A, '/rest/v1/'), { headers: { origin: ORIGIN, authorization: 'Bearer not.a.jwt' } }),
+      'storage': await fetch(url(A, '/storage/v1/bucket'), { headers: { origin: ORIGIN, authorization: `Bearer ${A.service}` } }),
+      'functions 401': await fetch(url(A, '/functions/v1/hello'), { headers: { origin: ORIGIN } }),
+    };
+    for (const [k, r] of Object.entries(actual)) eq(r.headers.get('access-control-allow-origin'), '*', `${k}: allow-origin (a duplicated header would read "*, *")`);
+    must(/content-range/i.test(actual['rest ok'].headers.get('access-control-expose-headers') ?? ''), 'Content-Range is exposed');
+    eq(actual['rest 401'].status, 401, 'error responses are readable too (status)');
+    if (REALTIME) {
+      const status = await new Promise((resolve) => {
+        const req = httpRequest({ host: `${A.ref}.localhost`, port: 80, path: `/realtime/v1/websocket?apikey=${A.anon}&vsn=1.0.0`, headers: { Connection: 'Upgrade', Upgrade: 'websocket', 'Sec-WebSocket-Version': '13', 'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ==', Origin: ORIGIN } });
+        req.on('upgrade', (res, socket) => { socket.destroy(); resolve(res.statusCode); });
+        req.on('response', (res) => resolve(res.statusCode));
+        req.on('error', () => resolve(0));
+        req.end();
+      });
+      eq(status, 101, 'realtime websocket upgrade with a foreign Origin');
+    }
+    return 'preflight 204 on 5 services; "*" origin, one value, errors included';
+  });
+
+  const HELLO = (word) => `Deno.serve(async (req) => { const rest = await fetch(Deno.env.get('SUPABASE_URL') + '/rest/v1/', { headers: { apikey: Deno.env.get('SUPABASE_ANON_KEY') } }); return Response.json({ hello: '${word}', restStatus: rest.status, hasDbUrl: !!Deno.env.get('SUPABASE_DB_URL') }); });`;
+  await check('functions: deploy hello via the API, call it with the anon key, wrong project key / no key rejected, redeploy, list, delete', async () => {
+    for (const p of [A, B]) eq(api('GET', `/api/projects/${p.ref}/health`).json.services.functions.ok, true, `functions health of ${p.ref}`);
+    const put = api('PUT', `/api/projects/${A.ref}/functions/hello`, HELLO('world'), 'text/plain');
+    eq(put.status, 200, `deploy (${JSON.stringify(put.json)})`);
+    const call = (p, key, extra = {}) => http(url(p, '/functions/v1/hello'), { headers: key ? { apikey: key, authorization: `Bearer ${key}`, ...extra } : extra });
+    const ok = await call(A, A.anon);
+    eq(ok.status, 200, `hello with A anon key (${ok.text.slice(0, 200)})`);
+    eq(ok.json.hello, 'world', 'hello body');
+    eq(ok.json.restStatus, 200, 'function reached its own project via SUPABASE_URL');
+    eq(ok.json.hasDbUrl, true, 'SUPABASE_DB_URL present');
+    eq((await call(A, A.token)).status, 200, 'hello with a signed-in user token');
+    eq((await call(A, undefined)).status, 401, 'hello without a key');
+    eq((await call(A, B.anon)).status, 401, 'hello with B anon key on A');
+    eq((await http(url(A, '/functions/v1/nope'), { headers: { apikey: A.anon, authorization: `Bearer ${A.anon}` } })).status, 404, 'unknown function');
+    // B runs its own router: A's key is refused there even though B has no such function
+    eq((await call(B, A.anon)).status, 401, 'hello with A key on B');
+    const put2 = api('PUT', `/api/projects/${A.ref}/functions/hello`, HELLO('again'), 'text/plain');
+    eq(put2.status, 200, 'redeploy');
+    eq((await call(A, A.anon)).json?.hello, 'again', 'redeployed source is served');
+    eq(api('GET', `/api/projects/${A.ref}/functions`).json.map((f) => f.name).join(','), 'hello', 'function list');
+    eq(api('PUT', `/api/projects/${A.ref}/functions/main`, 'x', 'text/plain').status, 422, 'main is reserved');
+    const memberOf = psql('postgres', `select string_agg(g.rolname, ',' order by g.rolname) from pg_auth_members m join pg_roles r on r.oid=m.member join pg_roles g on g.oid=m.roleid where r.rolname='fn_${A.ref}'`);
+    eq(memberOf, 'service_role', 'fn_ role memberships');
+    eq(api('DELETE', `/api/projects/${A.ref}/functions/hello`).status, 200, 'delete function');
+    eq((await call(A, A.anon)).status, 404, 'deleted function');
+    eq(api('PUT', `/api/projects/${A.ref}/functions/hello`, HELLO('again'), 'text/plain').status, 200, 'deployed again for the pause test');
+    eq(api('PUT', `/api/projects/${B.ref}/functions/hello`, HELLO('bee'), 'text/plain').status, 200, 'B deploy');
+    eq((await call(B, B.anon)).json?.hello, 'bee', 'B own function');
+    return 'deploy/call/redeploy/list/delete ok; fn_ is service_role only';
+  });
+
   await check('realtime: A broadcast + Postgres Changes work through its own tenant; A key on B is rejected', async () => {
     if (!REALTIME) return 'skipped: realtime not enabled in .env';
     psql(`app_${A.ref}`, 'create table public.rt_e2e(id serial primary key, v text); grant select on public.rt_e2e to anon; alter publication supabase_realtime add table public.rt_e2e');
@@ -267,11 +416,89 @@ try {
   await check('pause -> 503 -> resume -> 200', async () => {
     eq(api('POST', `/api/projects/${B.ref}/pause`).status, 202, 'pause');
     await waitStatus(B.ref, 'PAUSED', 60_000);
+    eq(psql('_supabase', `select count(*) from _supavisor.tenants where external_id='${B.ref}'`), '0', 'pooler tenant while paused');
     eq((await http(url(B, '/rest/v1/'))).status, 503, 'paused project');
+    eq((await http(url(B, '/functions/v1/hello'), { headers: { apikey: B.anon } })).status, 503, 'paused project functions route');
+    eq(docker(['inspect', '-f', '{{.State.Running}}', `functions-${B.ref}`]).out, 'false', 'functions container stopped while paused');
     eq((await http(url(A, '/rest/v1/'), { headers: { apikey: A.anon } })).status, 200, 'A while B paused');
     eq(api('POST', `/api/projects/${B.ref}/resume`).status, 202, 'resume');
     await waitStatus(B.ref, 'ACTIVE', 180_000);
+    eq(psql('_supabase', `select count(*) from _supavisor.tenants where external_id='${B.ref}'`), '1', 'pooler tenant after resume');
+    eq(psqlVia({ ...poolerLogin(B.ref), sql: 'select 1' }).out, '1', 'query through the pooler after resume');
     eq((await http(url(B, '/rest/v1/'))).status, 200, 'resumed project');
+    const fnAfter = await http(url(B, '/functions/v1/hello'), { headers: { apikey: B.anon, authorization: `Bearer ${B.anon}` } });
+    eq(fnAfter.status, 200, `B function after resume (${fnAfter.text.slice(0, 120)})`);
+  });
+
+  await check('recovery (--recovery): compose down + up, then restart of every multibase container: routes and services return with no manual step', async () => {
+    if (!RECOVERY) return 'skipped: run with --recovery (restarts the whole stack, adds ~3 min)';
+    const demo = api('GET', '/api/projects').json.find((p) => p.name === 'demo' && p.status === 'ACTIVE');
+    const targets = [{ ref: A.ref, anon: A.anon, label: 'A' }, { ref: B.ref, anon: B.anon, label: 'B' }];
+    if (demo) targets.push({ ref: demo.ref, anon: api('GET', `/api/projects/${demo.ref}/keys`).json.anon_key, label: 'demo' });
+    // time until every project answers GET /rest/v1/ with 200 through Caddy, then until the control plane reports everything healthy
+    async function recoverTimes(t0) {
+      const firstOk = {};
+      let allHealthyAt;
+      for (;;) {
+        const elapsed = Date.now() - t0;
+        if (elapsed > 420_000) throw new Error(`not recovered after 420 s (serving: ${JSON.stringify(firstOk)})`);
+        for (const t of targets) {
+          if (firstOk[t.label] !== undefined) continue;
+          try { if ((await http(url(t, '/rest/v1/'), { headers: { apikey: t.anon } })).status === 200) firstOk[t.label] = elapsed; } catch { /* stack still down */ }
+        }
+        if (Object.keys(firstOk).length === targets.length) {
+          try {
+            const bad = targets.filter((t) => api('GET', `/api/projects/${t.ref}/health`).json?.ok !== true);
+            if (bad.length === 0) { allHealthyAt = Date.now() - t0; break; }
+          } catch { /* control plane not up yet */ }
+        }
+        await sleep(500);
+      }
+      return { firstOk, allHealthyAt };
+    }
+    let loginRetries = 0;
+    async function verifyData() {
+      // GoTrue's /health does not touch the database, so the first login after a database restart can meet a stale pooled connection (one 500, measured); a client retry is the normal answer
+      let login;
+      for (let i = 0; i < 4; i++) {
+        login = await http(url(A, '/auth/v1/token?grant_type=password'), { method: 'POST', headers: jsonHeaders({ apikey: A.anon }), body: { email: A.email, password: PW } });
+        if (login.status === 200) break;
+        loginRetries++;
+        await sleep(1500);
+      }
+      eq(login.status, 200, 'A user can still log in (data survived)');
+      const fn = await http(url(A, '/functions/v1/hello'), { headers: { apikey: A.anon, authorization: `Bearer ${A.anon}` } });
+      eq(fn.status, 200, `A function after recovery (${fn.text.slice(0, 100)})`);
+      const pooled = psqlVia({ ...poolerLogin(A.ref), sql: 'select v from public.pooled_a' });
+      eq(pooled.out, 'via pooler', `pooler query after recovery (${pooled.err.slice(0, 150)})`);
+      eq((await http(url(A, '/storage/v1/bucket'), { headers: { authorization: `Bearer ${A.service}` } })).status, 200, 'storage after recovery');
+    }
+    const compose = (...args) => spawnSync('docker', ['compose', '--project-directory', root, '-f', join(root, 'compose.yaml'), ...args], { encoding: 'utf8' });
+
+    // 1. compose down + up (per-project containers are not compose services: they keep running)
+    const t1 = Date.now();
+    const down = compose('down');
+    must(down.status === 0, `compose down: ${down.stderr.slice(-300)}`);
+    const downTook = Date.now() - t1;
+    const t2 = Date.now();
+    const up = compose('up', '-d');
+    must(up.status === 0, `compose up: ${up.stderr.slice(-300)}`);
+    const upCmdTook = Date.now() - t2;
+    const r1 = await recoverTimes(t2);
+    await verifyData();
+
+    // 2. docker restart of every multibase container at once (compose services and per-project containers)
+    const ids = [
+      ...docker(['ps', '-q', '--filter', 'label=com.docker.compose.project=multibase']).out.split('\n'),
+      ...docker(['ps', '-q', '--filter', 'label=multibase.project']).out.split('\n'),
+    ].filter(Boolean);
+    const t3 = Date.now();
+    await Promise.all(ids.map((id) => new Promise((resolve) => { const c = spawn('docker', ['restart', id]); c.on('exit', resolve); })));
+    const restartCmdTook = Date.now() - t3;
+    const r2 = await recoverTimes(t3);
+    await verifyData();
+    const fmt = (o) => Object.entries(o).map(([k, v]) => `${k} ${(v / 1000).toFixed(1)}s`).join(', ');
+    return `first-login retries after restarts: ${loginRetries}; down ${(downTook / 1000).toFixed(0)}s, up -d ${(upCmdTook / 1000).toFixed(0)}s; serving after up: ${fmt(r1.firstOk)}; all healthy ${(r1.allHealthyAt / 1000).toFixed(0)}s. restart of ${ids.length} containers (${(restartCmdTook / 1000).toFixed(0)}s): serving ${fmt(r2.firstOk)}; all healthy ${(r2.allHealthyAt / 1000).toFixed(0)}s`;
   });
 
   await check('per-user erasure leaves no rows (auth.*, audit log, storage objects, files)', async () => {
@@ -299,7 +526,7 @@ try {
   });
 
   await check('crash during create: restart control plane mid-create -> clean outcome, no orphans', async () => {
-    const ref = await createProject('e2e-crash', {});
+    const ref = await createProject('e2e-crash', { functions: false });
     // kill as soon as the project database exists, i.e. between create steps 2 and 6
     await waitFor('app database to appear', () => psql('postgres', `select count(*) from pg_database where datname='app_${ref}'`) === '1' || undefined, 60_000, 150);
     const atKill = psql('multibase', `select status from projects where ref='${ref}'`);
@@ -325,6 +552,7 @@ try {
       eq(api('DELETE', `/api/projects/${p.ref}`).status, 202, 'delete');
       await waitStatus(p.ref, 'GONE', 180_000);
       eq(psql('postgres', `select count(*) from pg_database where datname='app_${p.ref}'`), '0', 'database');
+      eq(psql('_supabase', `select count(*) from _supavisor.tenants where external_id='${p.ref}'`), '0', 'pooler tenant');
       eq(psql('postgres', `select count(*) from pg_roles where rolname like '%\\_${p.ref}'`), '0', 'roles');
       eq(docker(['ps', '-aq', '--filter', `label=multibase.project=${p.ref}`]).out, '', 'containers');
       const routes = inCp(`const http=require('http');http.get({socketPath:'/run/caddy-admin/admin.sock',path:'/config/apps/http/servers/srv0/routes',headers:{host:'localhost'}},r=>{let b='';r.on('data',c=>b+=c);r.on('end',()=>console.log(b.includes('proj-${p.ref}')?'PRESENT':'ABSENT'))})`);
@@ -337,6 +565,7 @@ try {
         eq(psql('postgres', `select count(*) from pg_replication_slots where database='app_${p.ref}'`), '0', 'replication slot');
       }
       eq(docker(['exec', STORAGE, 'sh', '-c', `find /var/lib/storage -path '*${p.ref}*' | wc -l`]).out, '0', 'storage files');
+      eq(inCp(`console.log(require('fs').existsSync('/functions-data/${p.ref}'))`), 'false', 'functions source directory');
       eq((await http(url(p, '/rest/v1/'))).status, 404, 'deleted project host');
     });
   }

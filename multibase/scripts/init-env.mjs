@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Generates .env with random secrets. Never overwrites an existing .env.
 import { randomBytes, randomInt } from 'node:crypto';
-import { existsSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,16 +9,28 @@ import { fileURLToPath } from 'node:url';
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const envPath = join(root, '.env');
 
-if (existsSync(envPath)) {
-  console.log('.env already exists; not touching it.');
-  process.exit(0);
-}
-
 const hex = (n) => randomBytes(n).toString('hex');
 const alnum = (n) => {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
   return Array.from({ length: n }, () => chars[randomInt(chars.length)]).join('');
 };
+
+// Secrets added after the first release: appended to an existing .env when missing (values already there are never touched).
+const added = () => [
+  // Supavisor (shared pooler); VAULT_ENC_KEY must be exactly 32 characters
+  ['SUPAVISOR_SECRET_KEY_BASE', hex(32)],
+  ['SUPAVISOR_VAULT_ENC_KEY', alnum(32)],
+  ['SUPAVISOR_API_JWT_SECRET', hex(32)],
+  ['SUPAVISOR_METRICS_JWT_SECRET', hex(32)],
+];
+
+if (existsSync(envPath)) {
+  const have = new Set(readFileSync(envPath, 'utf8').split('\n').map((l) => l.slice(0, l.indexOf('='))));
+  const missing = added().filter(([k]) => !have.has(k));
+  if (missing.length > 0) appendFileSync(envPath, missing.map(([k, v]) => `${k}=${v}`).join('\n') + '\n');
+  console.log(`.env already exists; existing values untouched. Added ${missing.length} missing key(s): ${missing.map(([k]) => k).join(', ') || 'none'}`);
+  process.exit(0);
+}
 
 const dashboardUser = 'admin';
 const dashboardPassword = alnum(20);
@@ -51,6 +63,7 @@ const lines = [
   `REALTIME_DB_ENC_KEY=${alnum(16)}`,
   `DASHBOARD_USERNAME=${dashboardUser}`,
   `DASHBOARD_PASSWORD_HASH='${hash}'`,
+  ...added().map(([k, v]) => `${k}=${v}`),
   'MULTIBASE_DOMAIN=localhost',
   // shared Realtime is opt-in (about 300 MB): node scripts/init-env.mjs --realtime
   ...(process.argv.includes('--realtime') ? ['COMPOSE_PROFILES=realtime', 'REALTIME_ENABLED=1'] : []),
