@@ -1,0 +1,5 @@
+.claude/worktrees/
+.env
+*.env
+node_modules/
+data/
