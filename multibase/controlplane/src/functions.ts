@@ -31,9 +31,15 @@ export class FunctionsStore {
   }
 
   // The router is rewritten on every start so an upgraded control plane ships its newer router to existing projects.
-  async init(ref: string): Promise<void> {
+  // Returns true when the router on disk was missing or differed, i.e. a running container still holds the old one in memory.
+  async init(ref: string): Promise<boolean> {
+    const target = join(this.projectDir(ref), 'main', 'index.ts');
     await mkdir(join(this.projectDir(ref), 'main'), { recursive: true });
-    await this.atomicWrite(join(this.projectDir(ref), 'main', 'index.ts'), await readFile(this.mainSource, 'utf8'));
+    const source = await readFile(this.mainSource, 'utf8');
+    const had = await readFile(target, 'utf8').catch(() => undefined);
+    if (had === source) return false;
+    await this.atomicWrite(target, source);
+    return had !== undefined;
   }
 
   private async atomicWrite(path: string, content: string): Promise<void> {

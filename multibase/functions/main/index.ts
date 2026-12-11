@@ -46,8 +46,23 @@ const fail = (status: number, code: string, message: string) =>
 Deno.serve(async (req: Request) => {
   const name = new URL(req.url).pathname.split('/')[1] ?? '';
 
-  // preflight is answered by the function itself (it knows its own CORS policy), so it carries no JWT
-  if (req.method !== 'OPTIONS' && VERIFY_JWT) {
+  // OPTIONS is answered here and never reaches a user worker: it carries no JWT, so forwarding it would run any function unauthenticated.
+  // Same answer as the gateway's preflight (caddy.ts), whatever the path, before any function lookup.
+  if (req.method === 'OPTIONS') {
+    return new Response(null, {
+      status: 204,
+      headers: {
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS',
+        'Access-Control-Allow-Headers': req.headers.get('access-control-request-headers') ?? '',
+        'Access-Control-Max-Age': '86400',
+        Vary: 'Access-Control-Request-Headers',
+      },
+    });
+  }
+
+  // every other method (HEAD included) needs a valid JWT before the function name is even looked at, so names cannot be probed without a key
+  if (VERIFY_JWT) {
     const token = tokenOf(req);
     if (!token) return fail(401, 'UNAUTHORIZED_NO_AUTH_HEADER', 'Missing authorization header');
     if (!(await validJwt(token))) return fail(401, 'UNAUTHORIZED_LEGACY_JWT', 'Invalid JWT');

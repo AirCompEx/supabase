@@ -402,6 +402,55 @@ try {
     return 'deploy/call/redeploy/list/delete ok; fn_ is service_role only';
   });
 
+  // OPTIONS carries no JWT, so it must never reach a function: the marker function records a row on EVERY invocation that gets through
+  await check('functions: OPTIONS never reaches a function (204 from the router), every other method needs a key, CORS preflight intact', async () => {
+    psql(`app_${A.ref}`, "create table public.fn_marker(id serial primary key, m text); grant all on public.fn_marker to service_role; grant usage, select on sequence public.fn_marker_id_seq to service_role; notify pgrst, 'reload schema'");
+    const MARKER = `Deno.serve(async (req) => { const k = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY'); const r = await fetch(Deno.env.get('SUPABASE_URL') + '/rest/v1/fn_marker', { method: 'POST', headers: { apikey: k, authorization: 'Bearer ' + k, 'content-type': 'application/json', prefer: 'return=minimal' }, body: JSON.stringify({ m: req.method }) }); return Response.json({ marker: r.status }); });`;
+    eq(api('PUT', `/api/projects/${A.ref}/functions/marker`, MARKER, 'text/plain').status, 200, 'deploy marker');
+    const rows = () => Number(psql(`app_${A.ref}`, 'select count(*) from public.fn_marker'));
+    const fnUrl = (n) => url(A, `/functions/v1/${n}`);
+    const withKey = { apikey: A.anon, authorization: `Bearer ${A.anon}` };
+
+    // (c) with the right key the function runs (this proves the marker works, so "unchanged" below means something); PostgREST may need a moment to see the new table
+    await waitFor('marker function with the anon key', async () => ((await http(fnUrl('marker'), { headers: withKey })).json?.marker === 201 ? true : undefined), 60_000, 1500);
+    const base = rows();
+    must(base >= 1, 'marker row written by an authorised call');
+    eq((await http(fnUrl('marker'), { headers: withKey })).status, 200, 'GET with the anon key');
+    eq(rows(), base + 1, 'authorised call leaves exactly one marker row');
+
+    // (a) OPTIONS without a key: answered by the router with 204 and the CORS headers; the function never ran
+    for (const [label, headers] of [['no headers', {}], ['origin only', { origin: 'http://localhost:3000' }], ['junk key', { apikey: 'junk', authorization: 'Bearer junk' }]]) {
+      const res = await fetch(fnUrl('marker'), { method: 'OPTIONS', headers });
+      eq(res.status, 204, `OPTIONS ${label}`);
+      eq(res.headers.get('access-control-allow-origin'), '*', `OPTIONS ${label}: one allow-origin value`);
+      await res.arrayBuffer();
+    }
+    const unknownOpts = await fetch(fnUrl('does-not-exist'), { method: 'OPTIONS' });
+    eq(unknownOpts.status, 204, 'OPTIONS on an unknown function name is answered before any lookup');
+    await unknownOpts.arrayBuffer();
+    eq(rows(), base + 1, 'OPTIONS did not run the function');
+
+    // (b) every other method without a key: 401, also for HEAD and for names that do not exist (no enumeration)
+    for (const method of ['GET', 'POST', 'PUT', 'DELETE', 'HEAD', 'PATCH']) {
+      eq((await http(fnUrl('marker'), { method })).status, 401, `${method} without a key`);
+    }
+    eq((await http(fnUrl('does-not-exist'))).status, 401, 'unknown function without a key is 401, not 404');
+    eq((await http(fnUrl('marker'), { headers: { apikey: B.anon, authorization: `Bearer ${B.anon}` } })).status, 401, "another project's key");
+    eq((await http(fnUrl('does-not-exist'), { headers: withKey })).status, 404, 'unknown function with a key is still 404');
+    eq(rows(), base + 1, 'unauthenticated requests did not run the function');
+
+    // (d) a real preflight (what a browser sends) still gets the full answer
+    const pre = await fetch(fnUrl('marker'), { method: 'OPTIONS', headers: { origin: 'http://localhost:3000', 'access-control-request-method': 'POST', 'access-control-request-headers': 'authorization, apikey, content-type, x-client-info' } });
+    eq(pre.status, 204, 'preflight status');
+    eq(pre.headers.get('access-control-allow-origin'), '*', 'preflight allow-origin (single value)');
+    eq(pre.headers.get('access-control-allow-headers'), 'authorization, apikey, content-type, x-client-info', 'preflight echoes requested headers');
+    must(/POST/.test(pre.headers.get('access-control-allow-methods') ?? ''), 'preflight allow-methods');
+    await pre.arrayBuffer();
+    eq(rows(), base + 1, 'preflight did not run the function');
+    eq(api('DELETE', `/api/projects/${A.ref}/functions/marker`).status, 200, 'delete marker function');
+    return `OPTIONS x4 -> 204 with the function untouched (${base + 1} marker rows, all from the authorised calls); 6 methods + unknown name -> 401`;
+  });
+
   await check('realtime: A broadcast + Postgres Changes work through its own tenant; A key on B is rejected', async () => {
     if (!REALTIME) return 'skipped: realtime not enabled in .env';
     psql(`app_${A.ref}`, 'create table public.rt_e2e(id serial primary key, v text); grant select on public.rt_e2e to anon; alter publication supabase_realtime add table public.rt_e2e');
@@ -417,6 +466,11 @@ try {
     eq(api('POST', `/api/projects/${B.ref}/pause`).status, 202, 'pause');
     await waitStatus(B.ref, 'PAUSED', 60_000);
     eq(psql('_supabase', `select count(*) from _supavisor.tenants where external_id='${B.ref}'`), '0', 'pooler tenant while paused');
+    // the periodic repair removes a tenant that exists for a PAUSED project (here re-registered behind its back), within a few cycles
+    inCp(`import('/app/controlplane/dist/pooler.js').then((m) => new m.PoolerAdmin(process.env.SUPAVISOR_API_JWT_SECRET).putTenant({ ref: '${B.ref}', database: 'app_${B.ref}', pgbouncerPassword: process.env.PGBOUNCER_PASSWORD, serverVersion: '17' }))`);
+    await waitFor('pooler tenant of the paused project removed by the repair loop', () => (psql('_supabase', `select count(*) from _supavisor.tenants where external_id='${B.ref}'`) === '0' ? true : undefined), 30_000, 1000);
+    await sleep(7000); // two more cycles: it must stay gone
+    eq(psql('_supabase', `select count(*) from _supavisor.tenants where external_id='${B.ref}'`), '0', 'pooler tenant of a paused project after reconcile cycles');
     eq((await http(url(B, '/rest/v1/'))).status, 503, 'paused project');
     eq((await http(url(B, '/functions/v1/hello'), { headers: { apikey: B.anon } })).status, 503, 'paused project functions route');
     eq(docker(['inspect', '-f', '{{.State.Running}}', `functions-${B.ref}`]).out, 'false', 'functions container stopped while paused');

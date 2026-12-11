@@ -39,9 +39,7 @@ export async function reconcile(p: Provisioner): Promise<void> {
 
   for (const ref of await p.deps.functionsStore.listProjects()) found.add(ref);
   if (p.deps.pooler.enabled && (await p.deps.pooler.available())) {
-    // Supavisor has no list endpoint; its tenants live in its own metadata database
-    const tenants = await db.asAdmin('_supabase', (c) => c.query<{ external_id: string }>('SELECT external_id FROM _supavisor.tenants'));
-    for (const t of tenants.rows) if (REF_RE.test(t.external_id)) found.add(t.external_id);
+    for (const id of await poolerTenantIds(p)) found.add(id);
   }
 
   const orphans =[...found].filter((ref) => !known.has(ref));
@@ -51,7 +49,13 @@ export async function reconcile(p: Provisioner): Promise<void> {
   }
   for (const ref of orphans) {
     log(`removing orphan ${ref}`);
-    await p.locked(ref, () => p.removeOrphan(ref)).catch((e: unknown) => console.error(`[reconcile] orphan ${ref}: ${String(e)}`));
+    await p
+      .locked(ref, async () => {
+        // the listing is old: a project created since then is not an orphan
+        if (await registry.get(ref)) return;
+        await p.removeOrphan(ref);
+      })
+      .catch((e: unknown) => console.error(`[reconcile] orphan ${ref}: ${String(e)}`));
   }
 
   for (const row of rows) {
@@ -102,24 +106,77 @@ export async function reconcile(p: Provisioner): Promise<void> {
   }
 }
 
-// Caddy loses admin-pushed routes when it restarts; re-add any that are missing.
+// Supavisor has no list endpoint; its tenants live in its own metadata database
+export async function poolerTenantIds(p: Provisioner): Promise<Set<string>> {
+  const tenants = await p.deps.db.asAdmin('_supabase', (c) => c.query<{ external_id: string }>('SELECT external_id FROM _supavisor.tenants'));
+  return new Set(tenants.rows.map((t) => t.external_id).filter((id) => REF_RE.test(id)));
+}
+
+// Periodic repair (every few seconds). The listing below is only a hint of what MAY need work: every action is taken under the
+// project's lock on a row re-read there, so a pause/delete that finished after the listing is never undone (stale-row race).
+// Caddy loses admin-pushed routes when it restarts; re-add any that are missing. Pooler tenants follow the status: an ACTIVE
+// project has one, anything else (PAUSING/PAUSED/DELETING/FAILED/no row) has none.
 export async function repairRoutes(p: Provisioner): Promise<void> {
-  const { registry, caddy, cfg } = p.deps;
+  const { registry, caddy, cfg, pooler } = p.deps;
   const have = new Set(await caddy.routeIds());
-  const poolerUp = p.deps.pooler.enabled && (await p.deps.pooler.available());
-  for (const row of await registry.list()) {
-    // an ACTIVE project must have its pooler tenant (e.g. Supavisor started after the control plane's first reconcile)
-    if (poolerUp && row.status === 'ACTIVE' && row.pooler !== 'off' && !(await p.deps.pooler.hasTenant(row.ref))) {
-      await p.locked(row.ref, () => p.ensurePoolerTenant(row)).catch((e: unknown) => console.error(`[routes] pooler tenant ${row.ref}: ${String(e)}`));
-      log(`restored pooler tenant for ${row.ref}`);
-    }
-    if (have.has(`proj-${row.ref}`)) continue;
-    if (row.status === 'ACTIVE') {
-      await caddy.upsertRoute(activeRoute({ ref: row.ref, host: projectHost(cfg, row.ref), storage: row.storage !== 'off', realtime: row.realtime !== 'off', functions: row.functions !== 'off' }));
-      log(`restored route for ${row.ref}`);
-    } else if (row.status === 'PAUSED') {
-      await caddy.upsertRoute(pausedRoute(row.ref, projectHost(cfg, row.ref)));
-      log(`restored paused route for ${row.ref}`);
+  const poolerUp = pooler.enabled && (await pooler.available());
+  let tenants = new Set<string>();
+  let tenantError: unknown;
+  if (poolerUp) {
+    try {
+      tenants = await poolerTenantIds(p);
+    } catch (e) {
+      tenantError = e; // route repair below must not wait on the pooler's metadata; reported after it
     }
   }
+  const rows = await registry.list();
+  const known = new Set(rows.map((r) => r.ref));
+
+  for (const listed of rows) {
+    const wantsTenant = (r: { status: string; pooler: string }): boolean => r.status === 'ACTIVE' && r.pooler !== 'off';
+    // CREATING/RESUMING own their tenant and hold the lock for minutes: waiting on it would stall every other project's repair
+    const inFlight = listed.status === 'CREATING' || listed.status === 'RESUMING';
+    const maybeTenantWork = poolerUp && tenantError === undefined && !inFlight && wantsTenant(listed) !== tenants.has(listed.ref);
+    const maybeRouteWork = !have.has(`proj-${listed.ref}`) && (listed.status === 'ACTIVE' || listed.status === 'PAUSED');
+    if (!maybeTenantWork && !maybeRouteWork) continue;
+    await p
+      .locked(listed.ref, async () => {
+        const row = await registry.get(listed.ref);
+        if (!row) return;
+        if (maybeTenantWork) {
+          if (wantsTenant(row)) {
+            if (!(await pooler.hasTenant(row.ref))) {
+              await p.ensurePoolerTenant(row);
+              log(`restored pooler tenant for ${row.ref}`);
+            }
+          } else {
+            await pooler.deleteTenant(row.ref);
+            log(`removed pooler tenant of ${row.ref} (status ${row.status})`);
+          }
+        }
+        if (maybeRouteWork) {
+          if (row.status === 'ACTIVE') {
+            await caddy.upsertRoute(activeRoute({ ref: row.ref, host: projectHost(cfg, row.ref), storage: row.storage !== 'off', realtime: row.realtime !== 'off', functions: row.functions !== 'off' }));
+            log(`restored route for ${row.ref}`);
+          } else if (row.status === 'PAUSED') {
+            await caddy.upsertRoute(pausedRoute(row.ref, projectHost(cfg, row.ref)));
+            log(`restored paused route for ${row.ref}`);
+          }
+        }
+      })
+      .catch((e: unknown) => console.error(`[routes] ${listed.ref}: ${e instanceof Error ? e.message : String(e)}`));
+  }
+
+  // tenants of projects that no longer exist
+  for (const id of tenants) {
+    if (known.has(id)) continue;
+    await p
+      .locked(id, async () => {
+        if (await registry.get(id)) return;
+        await pooler.deleteTenant(id);
+        log(`removed pooler tenant ${id} (no such project)`);
+      })
+      .catch((e: unknown) => console.error(`[routes] pooler tenant ${id}: ${e instanceof Error ? e.message : String(e)}`));
+  }
+  if (tenantError !== undefined) throw tenantError;
 }

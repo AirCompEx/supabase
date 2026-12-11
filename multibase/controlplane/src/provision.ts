@@ -245,7 +245,8 @@ export class Provisioner {
   }
 
   async ensureContainers(row: ProjectRow, secrets: ProjectSecrets): Promise<void> {
-    if (row.functions !== 'off') await this.deps.functionsStore.init(row.ref);
+    // the router is read once at container start, so a newer router on disk means the running container is replaced
+    const routerChanged = row.functions !== 'off' && (await this.deps.functionsStore.init(row.ref));
     for (const spec of containersFor(this.deps.cfg, row.ref, secrets, row.functions !== 'off')) {
       await this.deps.docker.ensureImage(spec.image);
       // a container made from an older spec (new env, image or limits after an upgrade) is replaced; its data lives in the database
@@ -253,6 +254,9 @@ export class Provisioner {
       const have = await this.deps.docker.labelOf(spec.name, SPEC_LABEL);
       if (have !== undefined && have !== stamp) {
         log(`${spec.name}: spec changed, recreating`);
+        await this.deps.docker.remove(spec.name);
+      } else if (routerChanged && spec.name === functionsName(row.ref) && (await this.deps.docker.exists(spec.name))) {
+        log(`${spec.name}: router changed, recreating`);
         await this.deps.docker.remove(spec.name);
       }
       const labelled = { ...spec, labels: { ...spec.labels, [SPEC_LABEL]: stamp } };

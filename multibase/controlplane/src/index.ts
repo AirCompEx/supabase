@@ -50,17 +50,19 @@ async function main(): Promise<void> {
 
   // every 3 s: a recreated Caddy has no admin-pushed routes, so they are put back within seconds (logged once per distinct error)
   let lastRouteError = '';
-  setInterval(
-    () =>
-      void repairRoutes(provisioner)
-        .then(() => { lastRouteError = ''; })
-        .catch((e: unknown) => {
-          const msg = String(e);
-          if (msg !== lastRouteError) console.error(`[routes] ${msg}`);
-          lastRouteError = msg;
-        }),
-    3_000,
-  );
+  let repairing = false; // repairs wait for project locks (a create holds one for minutes): never let ticks pile up behind them
+  setInterval(() => {
+    if (repairing) return;
+    repairing = true;
+    void repairRoutes(provisioner)
+      .then(() => { lastRouteError = ''; })
+      .catch((e: unknown) => {
+        const msg = String(e);
+        if (msg !== lastRouteError) console.error(`[routes] ${msg}`);
+        lastRouteError = msg;
+      })
+      .finally(() => { repairing = false; });
+  }, 3_000);
   setInterval(
     () => void registry.list().then((rows) => purgeAuditLogs(db, rows.filter((r) => r.status === 'ACTIVE').map((r) => r.ref))).catch((e: unknown) => console.error(`[audit] ${String(e)}`)),
     24 * 3600 * 1000,

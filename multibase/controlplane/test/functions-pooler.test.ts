@@ -38,6 +38,15 @@ describe('FunctionsStore', () => {
     expect(existsSync(join(dir, 'data', ref))).toBe(false);
   });
 
+  it('init reports a changed router only when a router was already there and differs', async () => {
+    const { dir, s } = store();
+    expect(await s.init(ref)).toBe(false); // first write
+    expect(await s.init(ref)).toBe(false); // identical
+    writeFileSync(join(dir, 'data', ref, 'main', 'index.ts'), '// old router');
+    expect(await s.init(ref)).toBe(true); // a running container still holds the old one
+    expect(readFileSync(join(dir, 'data', ref, 'main', 'index.ts'), 'utf8')).toBe('// router');
+  });
+
   it('refuses names and refs that could escape the project directory', async () => {
     const { s } = store();
     await expect(s.put(ref, '../x', 'a')).rejects.toThrow();
