@@ -1,0 +1,17 @@
+{
+	admin unix//run/caddy-admin/admin.sock
+	auto_https off
+}
+
+http://studio.{$MULTIBASE_DOMAIN} {
+	basic_auth {
+		{$DASHBOARD_USERNAME} {$DASHBOARD_PASSWORD_HASH}
+	}
+	reverse_proxy controlplane:8080 {
+		header_up Authorization "Bearer {$CONTROLPLANE_TOKEN}"
+	}
+}
+
+http:// {
+	respond "unknown project" 404
+}

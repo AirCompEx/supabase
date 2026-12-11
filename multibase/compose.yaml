@@ -1,0 +1,166 @@
+# multibase P1 core. Bring up: node scripts/init-env.mjs && docker compose up -d --build
+name: multibase
+
+networks:
+  multibase-control:
+    name: multibase-control
+  multibase-apps:
+    name: multibase-apps
+
+volumes:
+  db-data:
+  db-config:
+  storage-data:
+  caddy-data:
+  caddy-admin:
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: 10m
+    max-file: "3"
+
+services:
+  db:
+    image: public.ecr.aws/supabase/postgres:17.12.0.006
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD: ${DB_SUPERUSER_PASSWORD:?run node scripts/init-env.mjs first}
+      POSTGRES_HOST: /var/run/postgresql
+      PGPORT: "5432"
+      POSTGRES_PORT: "5432"
+      PGPASSWORD: ${DB_SUPERUSER_PASSWORD}
+      PGDATABASE: postgres
+      POSTGRES_DB: postgres
+    volumes:
+      - db-data:/var/lib/postgresql/data
+      - db-config:/etc/postgresql-custom
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U supabase_admin -h 127.0.0.1 -d postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    networks:
+      multibase-control:
+        aliases: [db]
+      multibase-apps:
+        aliases: [db]
+    logging: *logging
+
+  caddy:
+    image: caddy:2.11.9
+    restart: unless-stopped
+    command: caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
+    environment:
+      DASHBOARD_USERNAME: ${DASHBOARD_USERNAME:?}
+      DASHBOARD_PASSWORD_HASH: ${DASHBOARD_PASSWORD_HASH:?}
+      CONTROLPLANE_TOKEN: ${CONTROLPLANE_TOKEN:?}
+      MULTIBASE_DOMAIN: ${MULTIBASE_DOMAIN:-localhost}
+    ports:
+      - "127.0.0.1:80:80"
+      - "[::1]:80:80"
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-admin:/run/caddy-admin
+    networks:
+      - multibase-control
+      - multibase-apps
+    logging: *logging
+
+  controlplane:
+    build:
+      context: .
+      dockerfile: controlplane/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+      caddy:
+        condition: service_started
+    environment:
+      DB_HOST: db
+      DB_SUPERUSER_PASSWORD: ${DB_SUPERUSER_PASSWORD}
+      PGBOUNCER_PASSWORD: ${PGBOUNCER_PASSWORD:?}
+      MULTIBASE_CP_PASSWORD: ${MULTIBASE_CP_PASSWORD:?}
+      MULTIBASE_MASTER_KEY: ${MULTIBASE_MASTER_KEY:?}
+      CONTROLPLANE_TOKEN: ${CONTROLPLANE_TOKEN}
+      STORAGE_ADMIN_KEY: ${STORAGE_ADMIN_KEY:?}
+      MULTIBASE_DOMAIN: ${MULTIBASE_DOMAIN:-localhost}
+      MULTIBASE_RECONCILE_PRUNE: ${MULTIBASE_RECONCILE_PRUNE:-0}
+      REALTIME_ENABLED: ${REALTIME_ENABLED:-0}
+      REALTIME_API_JWT_SECRET: ${REALTIME_API_JWT_SECRET:-}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - caddy-admin:/run/caddy-admin
+      - ./ui:/app/ui:ro
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+    networks:
+      - multibase-control
+    logging: *logging
+
+  storage:
+    image: public.ecr.aws/supabase/storage-api:v1.96.0
+    restart: unless-stopped
+    depends_on:
+      controlplane:
+        condition: service_healthy
+    environment:
+      IS_MULTITENANT: "true"
+      MULTITENANT_DATABASE_URL: postgres://multibase_cp:${MULTIBASE_CP_PASSWORD}@db:5432/multibase_storage
+      ADMIN_API_KEYS: ${STORAGE_ADMIN_KEY}
+      ENCRYPTION_KEY: ${STORAGE_ENCRYPTION_KEY:?}
+      AUTH_JWT_SECRET: ${STORAGE_AUTH_JWT_SECRET:?}
+      SERVER_PORT: "5000"
+      SERVER_ADMIN_PORT: "5001"
+      STORAGE_BACKEND: file
+      FILE_STORAGE_BACKEND_PATH: /var/lib/storage
+      REQUEST_X_FORWARDED_HOST_REGEXP: '^([a-z]{10})\.${MULTIBASE_DOMAIN:-localhost}$$'
+      DATABASE_SEARCH_PATH: storage
+      UPLOAD_FILE_SIZE_LIMIT: "52428800"
+      REGION: local
+      GLOBAL_S3_BUCKET: local
+    volumes:
+      - storage-data:/var/lib/storage
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://127.0.0.1:5000/status"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    networks:
+      - multibase-control
+    logging: *logging
+
+  # Shared Realtime (optional): enable with COMPOSE_PROFILES=realtime and REALTIME_ENABLED=1 in .env (init-env.mjs --realtime).
+  realtime:
+    profiles: ["realtime"]
+    image: public.ecr.aws/supabase/realtime:v2.181.0
+    restart: unless-stopped
+    depends_on:
+      controlplane:
+        condition: service_healthy
+    environment:
+      PORT: "4000"
+      DB_HOST: db
+      DB_PORT: "5432"
+      DB_USER: supabase_admin
+      DB_PASSWORD: ${DB_SUPERUSER_PASSWORD}
+      DB_NAME: postgres
+      DB_AFTER_CONNECT_QUERY: SET search_path TO _realtime
+      DB_ENC_KEY: ${REALTIME_DB_ENC_KEY:-supabaserealtime}
+      API_JWT_SECRET: ${REALTIME_API_JWT_SECRET:?}
+      METRICS_JWT_SECRET: ${REALTIME_METRICS_JWT_SECRET:?}
+      SECRET_KEY_BASE: ${REALTIME_SECRET_KEY_BASE:?}
+      ERL_AFLAGS: -proto_dist inet_tcp
+      DNS_NODES: "''"
+      RLIMIT_NOFILE: "10000"
+      APP_NAME: realtime
+      RUN_JANITOR: "false"
+      SEED_SELF_HOST: "false"
+    networks:
+      - multibase-control
+    logging: *logging

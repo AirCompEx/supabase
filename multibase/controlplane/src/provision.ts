@@ -1,0 +1,341 @@
+import type { CaddyAdmin } from './caddy.js';
+import { activeRoute, pausedRoute } from './caddy.js';
+import type { Config } from './config.js';
+import { newProjectSecrets, randomHex, randomRef, type ProjectSecrets } from './crypto.js';
+import type { Db } from './db.js';
+import type { Docker } from './docker.js';
+import { authName, projectContainers, projectHost, restName } from './containers.js';
+import type { HealthChecker } from './health.js';
+import { sleep } from './http.js';
+import type { ProjectRow, Registry } from './registry.js';
+import { allRoleNames, connectStatements, createRoleStatements, dbName, projectRoles } from './roles.js';
+import { ident, lit } from './sql.js';
+import type { RealtimeAdmin } from './realtime.js';
+import type { StorageAdmin } from './storage.js';
+
+export interface CreateInput {
+  name: string;
+  realtime: boolean;
+  storage: boolean;
+  functions: boolean;
+}
+
+export class ValidationError extends Error {}
+export class ConflictError extends Error {}
+export class NotFoundError extends Error {}
+
+export interface Deps {
+  cfg: Config;
+  db: Db;
+  registry: Registry;
+  docker: Docker;
+  caddy: CaddyAdmin;
+  storage: StorageAdmin;
+  realtime: RealtimeAdmin;
+  health: HealthChecker;
+}
+
+class Mutex {
+  private tail: Promise<unknown> = Promise.resolve();
+  run<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.tail.then(fn, fn);
+    this.tail = next.catch(() => undefined);
+    return next;
+  }
+}
+
+const log = (msg: string): void => console.log(`[provision] ${msg}`);
+
+export class Provisioner {
+  private readonly perProject = new Map<string, Mutex>();
+  // CREATE DATABASE ... TEMPLATE fails while the template has another session, so creations are serialised
+  private readonly templateLock = new Mutex();
+
+  constructor(readonly deps: Deps) {}
+
+  locked<T>(ref: string, fn: () => Promise<T>): Promise<T> {
+    let m = this.perProject.get(ref);
+    if (!m) {
+      m = new Mutex();
+      this.perProject.set(ref, m);
+    }
+    return m.run(fn);
+  }
+
+  // ---- lifecycle entry points: set the transitional status synchronously, finish in the background ----
+
+  async create(input: CreateInput): Promise<ProjectRow> {
+    if (input.functions) throw new ValidationError('functions are not implemented in this build');
+    if (input.realtime && !this.deps.cfg.realtimeEnabled) throw new ValidationError('realtime is not running in this stack (REALTIME_ENABLED=0)');
+    const row = await this.deps.registry.insert({
+      ref: randomRef(),
+      name: input.name,
+      realtime: input.realtime ? 'shared' : 'off',
+      storage: input.storage ? 'shared' : 'off',
+      functions: 'off',
+      pooler: 'off',
+      secrets: newProjectSecrets(),
+    });
+    this.background(row.ref, 'create', () => this.runCreate(row.ref));
+    return row;
+  }
+
+  async pause(ref: string): Promise<ProjectRow> {
+    const row = await this.require(ref);
+    if (row.status !== 'ACTIVE') throw new ConflictError(`cannot pause a project in status ${row.status}`);
+    await this.deps.registry.setStatus(ref, 'PAUSING');
+    this.background(ref, 'pause', () => this.runPause(ref));
+    return this.require(ref);
+  }
+
+  async resume(ref: string): Promise<ProjectRow> {
+    const row = await this.require(ref);
+    if (row.status !== 'PAUSED') throw new ConflictError(`cannot resume a project in status ${row.status}`);
+    await this.deps.registry.setStatus(ref, 'RESUMING');
+    this.background(ref, 'resume', () => this.runResume(ref));
+    return this.require(ref);
+  }
+
+  async delete(ref: string): Promise<ProjectRow> {
+    const row = await this.require(ref);
+    if (row.status !== 'DELETING') await this.deps.registry.setStatus(ref, 'DELETING');
+    this.background(ref, 'delete', () => this.runDelete(ref));
+    return this.require(ref);
+  }
+
+  async require(ref: string): Promise<ProjectRow> {
+    const row = await this.deps.registry.get(ref);
+    if (!row) throw new NotFoundError(`project ${ref} not found`);
+    return row;
+  }
+
+  background(ref: string, what: string, fn: () => Promise<void>): void {
+    void this.locked(ref, fn).catch((err: unknown) => console.error(`[provision] ${what} ${ref} failed: ${err instanceof Error ? err.stack : String(err)}`));
+  }
+
+  // ---- sequences ----
+
+  async runCreate(ref: string): Promise<void> {
+    const row = await this.require(ref);
+    const secrets = this.deps.registry.secretsOf(row);
+    try {
+      await this.ensureRuntime(row, secrets);
+      await this.waitHealthy(row, secrets, 120_000);
+      await this.deps.registry.setStatus(ref, 'ACTIVE');
+      log(`${ref} ACTIVE`);
+    } catch (err) {
+      console.error(`[provision] create ${ref} failed, rolling back: ${err instanceof Error ? err.message : String(err)}`);
+      await this.teardown(row, secrets, { purgeObjects: false }).catch((e: unknown) => console.error(`[provision] rollback of ${ref} incomplete: ${String(e)}`));
+      await this.deps.registry.setStatus(ref, 'FAILED');
+    }
+  }
+
+  async runPause(ref: string): Promise<void> {
+    const row = await this.require(ref);
+    await this.stopRuntime(row);
+    await this.deps.registry.setStatus(ref, 'PAUSED');
+  }
+
+  async runResume(ref: string): Promise<void> {
+    const row = await this.require(ref);
+    const secrets = this.deps.registry.secretsOf(row);
+    await this.ensureRuntime(row, secrets);
+    await this.waitHealthy(row, secrets, 120_000);
+    await this.deps.registry.setStatus(ref, 'ACTIVE');
+  }
+
+  async runDelete(ref: string): Promise<void> {
+    const row = await this.deps.registry.get(ref);
+    if (!row) return;
+    const secrets = this.deps.registry.secretsOf(row);
+    await this.teardown(row, secrets, { purgeObjects: true });
+    await this.deps.registry.remove(ref);
+    log(`${ref} deleted`);
+  }
+
+  // ---- idempotent steps ----
+
+  // Spec 5.3 steps 2-5, safe to call again for a project that is partly or fully built.
+  async ensureRuntime(row: ProjectRow, secrets: ProjectSecrets): Promise<void> {
+    await this.ensureDatabase(row, secrets);
+    await this.ensureContainers(row, secrets);
+    if (row.storage !== 'off') await this.ensureStorageTenant(row, secrets);
+    if (row.realtime !== 'off') await this.ensureRealtimeTenant(row, secrets);
+    await this.deps.caddy.upsertRoute(activeRoute(this.target(row)));
+  }
+
+  private target(row: ProjectRow) {
+    return { ref: row.ref, host: projectHost(this.deps.cfg, row.ref), storage: row.storage !== 'off', realtime: row.realtime !== 'off' };
+  }
+
+  async ensureDatabase(row: ProjectRow, secrets: ProjectSecrets): Promise<void> {
+    const ref = row.ref;
+    const database = dbName(ref);
+    const admin = this.deps.db.admin;
+    const have = await admin.query('SELECT 1 FROM pg_database WHERE datname = $1', [database]);
+    if (have.rowCount === 0) {
+      await this.templateLock.run(async () => {
+        if (row.realtime !== 'off') await this.ensureRealtimeTemplate();
+        for (let attempt = 1; ; attempt++) {
+          try {
+            await admin.query(`CREATE DATABASE ${ident(database)} TEMPLATE multibase_template`);
+            return;
+          } catch (err) {
+            if (attempt >= 10 || !/being accessed by other users/.test(String(err))) throw err;
+            await sleep(500);
+          }
+        }
+      });
+    }
+    // database-level settings and ACLs are not copied by CREATE DATABASE (spec 5.5)
+    await admin.query(`ALTER DATABASE ${ident(database)} SET "app.settings.jwt_exp" TO '3600'`);
+    const stock = await admin.query<{ s: string }>(
+      `SELECT unnest(setconfig) AS s FROM pg_db_role_setting rs JOIN pg_database d ON d.oid = rs.setdatabase
+       WHERE d.datname = 'postgres' AND rs.setrole = 0`,
+    );
+    for (const { s } of stock.rows) {
+      const eq = s.indexOf('=');
+      const name = s.slice(0, eq);
+      if (name === 'app.settings.jwt_exp' || name === 'app.settings.jwt_secret') continue;
+      throw new Error(`stock postgres database carries setting ${name}; the copy rule for it is not implemented`);
+    }
+
+    const roles = projectRoles(ref, secrets, { storage: row.storage !== 'off', realtime: row.realtime !== 'off', functions: false });
+    for (const role of roles) {
+      const exists = ((await admin.query('SELECT 1 FROM pg_roles WHERE rolname = $1', [role.name])).rowCount ?? 0) > 0;
+      const parentSettings = (
+        await admin.query<{ s: string }>(
+          `SELECT unnest(setconfig) AS s FROM pg_db_role_setting rs JOIN pg_roles r ON r.oid = rs.setrole
+           WHERE r.rolname = $1 AND rs.setdatabase = 0`,
+          [role.parent],
+        )
+      ).rows.map((r) => r.s);
+      for (const stmt of createRoleStatements(role, exists, parentSettings)) await admin.query(stmt);
+    }
+    for (const stmt of connectStatements(database, roles)) await admin.query(stmt);
+  }
+
+  async ensureContainers(row: ProjectRow, secrets: ProjectSecrets): Promise<void> {
+    for (const spec of projectContainers(this.deps.cfg, row.ref, secrets)) {
+      await this.deps.docker.ensureImage(spec.image);
+      if (!(await this.deps.docker.exists(spec.name))) await this.deps.docker.create(spec);
+      await this.deps.docker.start(spec.name);
+    }
+  }
+
+  async ensureStorageTenant(row: ProjectRow, secrets: ProjectSecrets): Promise<void> {
+    for (let i = 0; i < 30 && !(await this.deps.storage.available()); i++) await sleep(2000);
+    const url = `postgres://stor_${row.ref}:${encodeURIComponent(secrets.passwords.stor)}@db:5432/${dbName(row.ref)}`;
+    await this.deps.storage.registerTenant({ ref: row.ref, anonKey: secrets.anon_key, serviceKey: secrets.service_role_key, jwtSecret: secrets.jwt_secret, databaseUrl: url });
+  }
+
+  // Realtime's tenant migrations modify supautils-reserved roles, which only a superuser may do. They run once, as a superuser,
+  // against the template through a throwaway tenant, so a project's own tenant finds every migration already applied (spec 5.5).
+  // Caller holds templateLock. Marked with a database comment because the locked template cannot be queried.
+  async ensureRealtimeTemplate(): Promise<void> {
+    const { db, realtime } = this.deps;
+    const marker = 'multibase: realtime schema pre-migrated';
+    const done = await db.admin.query<{ c: string | null }>("SELECT shobj_description(oid, 'pg_database') AS c FROM pg_database WHERE datname = 'multibase_template'");
+    if (done.rows[0]?.c === marker) return;
+    for (let i = 0; i < 60 && !(await realtime.available()); i++) await sleep(2000);
+    if (!(await realtime.available())) throw new Error('realtime service is not reachable; cannot pre-migrate the template');
+
+    const tenant = { ref: 'tmpl', jwtSecret: randomHex(32), dbName: 'multibase_template', dbUser: 'supabase_admin', dbPassword: this.deps.cfg.superuserPassword };
+    await db.admin.query('ALTER DATABASE multibase_template WITH ALLOW_CONNECTIONS true');
+    try {
+      await realtime.deleteTenant(tenant.ref);
+      await realtime.registerTenant(tenant);
+      await realtime.health(tenant.ref);
+      const n = await realtime.settled(
+        () => db.asAdmin('multibase_template', async (c) => Number((await c.query<{ n: string }>('SELECT count(*) AS n FROM realtime.schema_migrations')).rows[0]?.n ?? 0)),
+        50,
+        180_000,
+      );
+      // a project's rt_ role is a member of supabase_realtime_admin, so it must own what its tenant migrator touches
+      await db.asAdmin('multibase_template', async (c) => {
+        await c.query('ALTER SCHEMA realtime OWNER TO supabase_realtime_admin');
+        await c.query('ALTER TABLE realtime.schema_migrations OWNER TO supabase_realtime_admin');
+      });
+      log(`template: realtime schema pre-migrated (${n} migrations)`);
+    } finally {
+      await realtime.deleteTenant(tenant.ref).catch((e: unknown) => console.error(`[provision] removing template tenant: ${String(e)}`));
+      await db.admin.query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'multibase_template'");
+      await db.admin.query('ALTER DATABASE multibase_template WITH ALLOW_CONNECTIONS false');
+    }
+    await db.admin.query(`COMMENT ON DATABASE multibase_template IS ${lit(marker)}`);
+  }
+
+  async ensureRealtimeTenant(row: ProjectRow, secrets: ProjectSecrets): Promise<void> {
+    await this.deps.realtime.registerTenant({
+      ref: row.ref,
+      jwtSecret: secrets.jwt_secret,
+      dbName: dbName(row.ref),
+      dbUser: `rt_${row.ref}`,
+      dbPassword: secrets.passwords.rt,
+    });
+  }
+
+  async stopRuntime(row: ProjectRow): Promise<void> {
+    await this.deps.caddy.upsertRoute(pausedRoute(row.ref, projectHost(this.deps.cfg, row.ref)));
+    await this.deps.docker.stop(authName(row.ref));
+    await this.deps.docker.stop(restName(row.ref));
+  }
+
+  async waitHealthy(row: ProjectRow, secrets: ProjectSecrets, timeoutMs: number): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    let last = '';
+    while (Date.now() < deadline) {
+      const h = await this.deps.health.check(row, secrets);
+      if (h.ok) return;
+      last = Object.entries(h.services)
+        .filter(([, s]) => s.enabled && s.ok !== true)
+        .map(([k, s]) => `${k}: ${s.detail}`)
+        .join('; ');
+      await sleep(2000);
+    }
+    throw new Error(`project ${row.ref} not healthy after ${timeoutMs / 1000}s (${last})`);
+  }
+
+  // Reverse of ensureRuntime. Order matters: route, containers, tenant, then DROP DATABASE (fails with sessions open), then roles.
+  async teardown(row: ProjectRow, secrets: ProjectSecrets | undefined, opts: { purgeObjects: boolean }): Promise<void> {
+    await this.deps.caddy.removeRoute(row.ref);
+    await this.deps.docker.remove(authName(row.ref));
+    await this.deps.docker.remove(restName(row.ref));
+    if (row.storage !== 'off' && (await this.deps.storage.available())) {
+      if (opts.purgeObjects && secrets && (await this.deps.storage.hasTenant(row.ref))) await this.deps.storage.purgeObjects(row.ref, secrets.service_role_key);
+      await this.deps.storage.deleteTenant(row.ref);
+    } else if (row.storage !== 'off' && opts.purgeObjects) {
+      throw new Error('storage service unavailable; cannot purge objects, will retry');
+    }
+    if (row.realtime !== 'off' && (await this.deps.realtime.available())) await this.deps.realtime.deleteTenant(row.ref);
+    await this.dropDatabaseAndRoles(row.ref);
+  }
+
+  async dropDatabaseAndRoles(ref: string): Promise<void> {
+    // an active logical replication slot (Realtime) blocks DROP DATABASE
+    await this.deps.db.admin.query(
+      `SELECT pg_terminate_backend(active_pid) FROM pg_replication_slots WHERE database = $1 AND active_pid IS NOT NULL`,
+      [dbName(ref)],
+    );
+    await this.deps.db.admin.query(`SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE database = $1 AND NOT active`, [dbName(ref)]);
+    await this.deps.db.admin.query(`DROP DATABASE IF EXISTS ${ident(dbName(ref))} WITH (FORCE)`);
+    for (const role of allRoleNames(ref)) {
+      // DROP OWNED also revokes the role's privileges on shared objects such as the GRANT SET ON PARAMETER of rt_ roles
+      const exists = ((await this.deps.db.admin.query('SELECT 1 FROM pg_roles WHERE rolname = $1', [role])).rowCount ?? 0) > 0;
+      if (exists) await this.deps.db.admin.query(`DROP OWNED BY ${ident(role)}`);
+      await this.deps.db.admin.query(`DROP ROLE IF EXISTS ${ident(role)}`);
+    }
+  }
+
+  // Resources with no registry row (spec 5.3 reconcile): nothing to purge objects with, the registry is gone.
+  async removeOrphan(ref: string): Promise<void> {
+    await this.deps.caddy.removeRoute(ref);
+    await this.deps.docker.remove(authName(ref));
+    await this.deps.docker.remove(restName(ref));
+    if (await this.deps.storage.available()) await this.deps.storage.deleteTenant(ref);
+    if (this.deps.cfg.realtimeEnabled && (await this.deps.realtime.available())) await this.deps.realtime.deleteTenant(ref);
+    await this.dropDatabaseAndRoles(ref);
+  }
+}
+
+
