@@ -1,0 +1,219 @@
+diff --git a/apps/studio/routes/api/platform/projects/$ref/api-keys/temporary.ts b/apps/studio/routes/api/platform/projects/$ref/api-keys/temporary.ts
+index 739b16d5..96d040e2 100644
+--- a/apps/studio/routes/api/platform/projects/$ref/api-keys/temporary.ts
++++ b/apps/studio/routes/api/platform/projects/$ref/api-keys/temporary.ts
+@@ -1,11 +1,12 @@
+ import { createFileRoute } from '@tanstack/react-router'
+ 
+ import { createApiHandlers } from '@/lib/api/apiWrapper'
++import { getProjectScope } from '@/lib/api/multibase/project'
+ 
+ export const Route = createFileRoute('/api/platform/projects/$ref/api-keys/temporary')({
+   server: {
+     handlers: createApiHandlers({
+-      POST: () => Response.json({ api_key: process.env.SUPABASE_SERVICE_KEY ?? '' }),
++      POST: () => Response.json({ api_key: getProjectScope().serviceKey }),
+     }),
+   },
+ })
+diff --git a/apps/studio/routes/api/platform/projects/$ref/api/graphql.ts b/apps/studio/routes/api/platform/projects/$ref/api/graphql.ts
+index 1da4ef0d..7a28e7c3 100644
+--- a/apps/studio/routes/api/platform/projects/$ref/api/graphql.ts
++++ b/apps/studio/routes/api/platform/projects/$ref/api/graphql.ts
+@@ -2,6 +2,7 @@ import { createFileRoute } from '@tanstack/react-router'
+ 
+ import { parseJsonBody } from '@/lib/api/apiHelpers'
+ import { createApiHandlers } from '@/lib/api/apiWrapper'
++import { getProjectScope } from '@/lib/api/multibase/project'
+ 
+ export const Route = createFileRoute('/api/platform/projects/$ref/api/graphql')({
+   server: {
+@@ -10,11 +11,12 @@ export const Route = createFileRoute('/api/platform/projects/$ref/api/graphql')(
+         const authorizationHeader = request.headers.get('x-graphql-authorization')
+         const body = await parseJsonBody(request)
+ 
+-        const response = await fetch(`${process.env.SUPABASE_URL}/graphql/v1`, {
++        const scope = getProjectScope()
++        const response = await scope.fetch(`${scope.url}/graphql/v1`, {
+           method: 'POST',
+           headers: {
+-            apikey: process.env.SUPABASE_SERVICE_KEY!,
+-            Authorization: authorizationHeader ?? `Bearer ${process.env.SUPABASE_ANON_KEY}`,
++            apikey: scope.serviceKey,
++            Authorization: authorizationHeader ?? `Bearer ${scope.anonKey}`,
+             'Content-Type': 'application/json',
+           },
+           body: JSON.stringify(body),
+diff --git a/apps/studio/routes/api/platform/projects/$ref/api/rest.ts b/apps/studio/routes/api/platform/projects/$ref/api/rest.ts
+index dd88e65c..906a4994 100644
+--- a/apps/studio/routes/api/platform/projects/$ref/api/rest.ts
++++ b/apps/studio/routes/api/platform/projects/$ref/api/rest.ts
+@@ -1,15 +1,17 @@
+ import { createFileRoute } from '@tanstack/react-router'
+ 
+ import { createApiHandlers } from '@/lib/api/apiWrapper'
++import { getProjectScope } from '@/lib/api/multibase/project'
+ 
+ export const Route = createFileRoute('/api/platform/projects/$ref/api/rest')({
+   server: {
+     handlers: createApiHandlers({
+       GET: async () => {
+-        const response = await fetch(`${process.env.SUPABASE_URL}/rest/v1/`, {
++        const scope = getProjectScope()
++        const response = await scope.fetch(`${scope.url}/rest/v1/`, {
+           method: 'GET',
+           headers: {
+-            apikey: process.env.SUPABASE_SERVICE_KEY!,
++            apikey: scope.serviceKey,
+           },
+         })
+         if (response.ok) {
+diff --git a/apps/studio/routes/api/platform/projects/$ref/config/postgrest.ts b/apps/studio/routes/api/platform/projects/$ref/config/postgrest.ts
+index 4ac741c4..74134bdd 100644
+--- a/apps/studio/routes/api/platform/projects/$ref/config/postgrest.ts
++++ b/apps/studio/routes/api/platform/projects/$ref/config/postgrest.ts
+@@ -2,6 +2,7 @@ import { createFileRoute } from '@tanstack/react-router'
+ import { components } from 'api-types'
+ 
+ import { createApiHandlers } from '@/lib/api/apiWrapper'
++import { currentProject } from '@/lib/api/multibase/context'
+ import { DEFAULT_EXPOSED_SCHEMAS } from '@/lib/api/self-hosted/constants'
+ 
+ export const Route = createFileRoute('/api/platform/projects/$ref/config/postgrest')({
+@@ -13,6 +14,7 @@ export const Route = createFileRoute('/api/platform/projects/$ref/config/postgre
+           db_extra_search_path: process.env.PGRST_DB_EXTRA_SEARCH_PATH ?? 'public',
+           db_schema: DEFAULT_EXPOSED_SCHEMAS,
+           jwt_secret:
++            currentProject()?.keys.jwt_secret ??
+             process.env.AUTH_JWT_SECRET ??
+             'super-secret-jwt-token-with-at-least-32-characters-long',
+           max_rows: Number(process.env.PGRST_DB_MAX_ROWS) || 1000,
+diff --git a/apps/studio/routes/api/platform/projects/$ref/databases.ts b/apps/studio/routes/api/platform/projects/$ref/databases.ts
+index e0486a4b..c057f76b 100644
+--- a/apps/studio/routes/api/platform/projects/$ref/databases.ts
++++ b/apps/studio/routes/api/platform/projects/$ref/databases.ts
+@@ -1,30 +1,34 @@
+ import { createFileRoute } from '@tanstack/react-router'
+ 
+ import { createApiHandlers } from '@/lib/api/apiWrapper'
++import { currentProject } from '@/lib/api/multibase/context'
++import { toStudioStatus } from '@/lib/api/multibase/project'
+ import { POSTGRES_PORT } from '@/lib/api/self-hosted/constants'
+ import { PROJECT_DB_HOST, PROJECT_REST_URL } from '@/lib/constants/api'
+ 
+ export const Route = createFileRoute('/api/platform/projects/$ref/databases')({
+   server: {
+     handlers: createApiHandlers({
+-      GET: () =>
+-        Response.json([
++      GET: () => {
++        const ctx = currentProject()
++        return Response.json([
+           {
+             cloud_provider: 'localhost',
+             connectionString: '',
+             connection_string_read_only: '',
+-            db_host: PROJECT_DB_HOST,
+-            db_name: 'postgres',
++            db_host: ctx ? 'db' : PROJECT_DB_HOST,
++            db_name: ctx ? `app_${ctx.ref}` : 'postgres',
+             db_port: POSTGRES_PORT,
+             db_user: 'postgres',
+-            identifier: 'default',
+-            inserted_at: '',
++            identifier: ctx ? ctx.ref : 'default',
++            inserted_at: ctx ? ctx.project.created_at : '',
+             region: 'local',
+-            restUrl: PROJECT_REST_URL,
++            restUrl: ctx ? `${ctx.project.url}/rest/v1/` : PROJECT_REST_URL,
+             size: '',
+-            status: 'ACTIVE_HEALTHY',
++            status: ctx ? toStudioStatus(ctx.project.status) : 'ACTIVE_HEALTHY',
+           },
+-        ]),
++        ])
++      },
+     }),
+   },
+ })
+diff --git a/apps/studio/routes/api/platform/projects/$ref/index.ts b/apps/studio/routes/api/platform/projects/$ref/index.ts
+index 0d3eb750..c2b66cdd 100644
+--- a/apps/studio/routes/api/platform/projects/$ref/index.ts
++++ b/apps/studio/routes/api/platform/projects/$ref/index.ts
+@@ -1,14 +1,19 @@
+ import { createFileRoute } from '@tanstack/react-router'
+ 
+ import { createApiHandlers } from '@/lib/api/apiWrapper'
++import { currentProject } from '@/lib/api/multibase/context'
++import { toStudioProject } from '@/lib/api/multibase/project'
+ import { DEFAULT_PROJECT, PROJECT_REST_URL } from '@/lib/constants/api'
+ 
+ export const Route = createFileRoute('/api/platform/projects/$ref/')({
+   server: {
+     handlers: createApiHandlers({
+       // Platform specific endpoint
+-      GET: () =>
+-        Response.json({ ...DEFAULT_PROJECT, connectionString: '', restUrl: PROJECT_REST_URL }),
++      GET: () => {
++        const ctx = currentProject()
++        if (ctx) return Response.json({ ...toStudioProject(ctx.project), connectionString: '' })
++        return Response.json({ ...DEFAULT_PROJECT, connectionString: '', restUrl: PROJECT_REST_URL })
++      },
+     }),
+   },
+ })
+diff --git a/apps/studio/routes/api/platform/projects/$ref/settings.ts b/apps/studio/routes/api/platform/projects/$ref/settings.ts
+index e6fe9981..5b713c4b 100644
+--- a/apps/studio/routes/api/platform/projects/$ref/settings.ts
++++ b/apps/studio/routes/api/platform/projects/$ref/settings.ts
+@@ -1,12 +1,17 @@
+ import { createFileRoute } from '@tanstack/react-router'
+ 
+ import { createApiHandlers } from '@/lib/api/apiWrapper'
++import { currentProject } from '@/lib/api/multibase/context'
++import { toStudioSettings } from '@/lib/api/multibase/project'
+ import { getProjectSettings } from '@/lib/api/self-hosted/settings'
+ 
+ export const Route = createFileRoute('/api/platform/projects/$ref/settings')({
+   server: {
+     handlers: createApiHandlers({
+-      GET: () => Response.json(getProjectSettings()),
++      GET: () => {
++        const ctx = currentProject()
++        return Response.json(ctx ? toStudioSettings(ctx.project, ctx.keys) : getProjectSettings())
++      },
+     }),
+   },
+ })
+diff --git a/apps/studio/routes/api/platform/projects/index.ts b/apps/studio/routes/api/platform/projects/index.ts
+index 8ec0c142..857980d9 100644
+--- a/apps/studio/routes/api/platform/projects/index.ts
++++ b/apps/studio/routes/api/platform/projects/index.ts
+@@ -1,13 +1,26 @@
+ import { createFileRoute } from '@tanstack/react-router'
+ 
+ import { createApiHandlers } from '@/lib/api/apiWrapper'
++import { controlPlane, isMultibase } from '@/lib/api/multibase/controlplane'
++import { toStudioProject } from '@/lib/api/multibase/project'
+ import { DEFAULT_PROJECT } from '@/lib/constants/api'
+ 
+ export const Route = createFileRoute('/api/platform/projects/')({
+   server: {
+     handlers: createApiHandlers({
+       // Platform specific endpoint
+-      GET: () => Response.json([DEFAULT_PROJECT]),
++      GET: async ({ request }) => {
++        if (!isMultibase()) return Response.json([DEFAULT_PROJECT])
++        const projects = (await controlPlane.list()).map(toStudioProject)
++        // Version 2 callers (useProjectsInfiniteQuery) expect the paginated shape
++        if (request.headers.get('version') === '2') {
++          return Response.json({
++            projects,
++            pagination: { count: projects.length, limit: projects.length, offset: 0 },
++          })
++        }
++        return Response.json(projects)
++      },
+     }),
+   },
+ })

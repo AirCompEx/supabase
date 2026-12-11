@@ -1,0 +1,108 @@
+diff --git a/apps/studio/components/interfaces/App/RouteValidationWrapper.tsx b/apps/studio/components/interfaces/App/RouteValidationWrapper.tsx
+index 8c08eadf..99267eb1 100644
+--- a/apps/studio/components/interfaces/App/RouteValidationWrapper.tsx
++++ b/apps/studio/components/interfaces/App/RouteValidationWrapper.tsx
+@@ -32,7 +32,7 @@ export const RouteValidationWrapper = ({ children }: PropsWithChildren<{}>) => {
+     ? !!lastVisitedOrganization
+       ? `/org/${lastVisitedOrganization}`
+       : '/organizations'
+-    : '/project/default'
++    : '/projects'
+ 
+   /**
+    * Array of urls/routes that should be ignored
+diff --git a/apps/studio/components/layouts/AccountLayout/AccountLayout.tsx b/apps/studio/components/layouts/AccountLayout/AccountLayout.tsx
+index bde36317..83fe5be1 100644
+--- a/apps/studio/components/layouts/AccountLayout/AccountLayout.tsx
++++ b/apps/studio/components/layouts/AccountLayout/AccountLayout.tsx
+@@ -37,7 +37,7 @@ const AccountLayout = ({ children, title }: PropsWithChildren<AccountLayoutProps
+         ? `/org/${lastVisitedOrganization}`
+         : IS_PLATFORM
+           ? '/organizations'
+-          : '/project/default'
++          : '/projects'
+ 
+   const pageTitle = buildStudioPageTitle({
+     section: title,
+diff --git a/apps/studio/components/layouts/DefaultLayout.tsx b/apps/studio/components/layouts/DefaultLayout.tsx
+index a17ab046..fb8a1c83 100644
+--- a/apps/studio/components/layouts/DefaultLayout.tsx
++++ b/apps/studio/components/layouts/DefaultLayout.tsx
+@@ -72,7 +72,7 @@ export const DefaultLayout = ({
+         ? `/org/${lastVisitedOrganization}`
+         : IS_PLATFORM
+           ? '/organizations'
+-          : '/project/default'
++          : '/projects'
+     : undefined
+ 
+   const contentMinSizePercentage = 50
+diff --git a/apps/studio/components/layouts/Navigation/LayoutHeader/HomeIcon.tsx b/apps/studio/components/layouts/Navigation/LayoutHeader/HomeIcon.tsx
+index c015c04c..83dd7a26 100644
+--- a/apps/studio/components/layouts/Navigation/LayoutHeader/HomeIcon.tsx
++++ b/apps/studio/components/layouts/Navigation/LayoutHeader/HomeIcon.tsx
+@@ -24,7 +24,7 @@ export const HomeIcon = ({ className }: { className?: string }) => {
+     return '/organizations'
+   }
+ 
+-  const href = IS_PLATFORM ? getDefaultOrgRedirect() : '/project/default'
++  const href = IS_PLATFORM ? getDefaultOrgRedirect() : '/projects'
+ 
+   return (
+     <Tooltip>
+diff --git a/apps/studio/redirects.shared.ts b/apps/studio/redirects.shared.ts
+index a141fa81..f80dc7c4 100644
+--- a/apps/studio/redirects.shared.ts
++++ b/apps/studio/redirects.shared.ts
+@@ -30,12 +30,12 @@ export const PLATFORM_REDIRECTS: StudioRedirect[] = [
+ ]
+ 
+ export const SELF_HOSTED_REDIRECTS: StudioRedirect[] = [
+-  { source: '/', destination: '/project/default', permanent: false },
+-  { source: '/register', destination: '/project/default', permanent: false },
+-  { source: '/signup', destination: '/project/default', permanent: false },
+-  { source: '/signin', destination: '/project/default', permanent: false },
+-  { source: '/login', destination: '/project/default', permanent: false },
+-  { source: '/log-in', destination: '/project/default', permanent: false },
++  { source: '/', destination: '/projects', permanent: false },
++  { source: '/register', destination: '/projects', permanent: false },
++  { source: '/signup', destination: '/projects', permanent: false },
++  { source: '/signin', destination: '/projects', permanent: false },
++  { source: '/login', destination: '/projects', permanent: false },
++  { source: '/log-in', destination: '/projects', permanent: false },
+   { source: '/project/:ref/building', destination: '/project/:ref', permanent: false },
+ ]
+ 
+@@ -382,7 +382,6 @@ export const SHARED_REDIRECTS: StudioRedirect[] = [
+     permanent: true,
+   },
+   { source: '/org/:slug/invoices', destination: '/org/:slug/billing#invoices', permanent: true },
+-  { source: '/projects', destination: '/organizations', permanent: false },
+   {
+     source: '/project/:ref/settings/auth',
+     destination: '/project/:ref/auth/providers',
+diff --git a/apps/studio/routes/index.tsx b/apps/studio/routes/index.tsx
+index 8d9858b9..3fae9722 100644
+--- a/apps/studio/routes/index.tsx
++++ b/apps/studio/routes/index.tsx
+@@ -35,7 +35,7 @@ export const Route = createFileRoute('/')({
+       throw redirect<AnyRouter, string>({ to: '/org', search: carried(false), hash: location.hash })
+     }
+     throw redirect<AnyRouter, string>({
+-      to: '/project/default',
++      to: '/projects',
+       search: carried(false),
+       hash: location.hash,
+     })
+diff --git a/apps/studio/routes/project/$ref/index.tsx b/apps/studio/routes/project/$ref/index.tsx
+index 14cbd48f..7559e918 100644
+--- a/apps/studio/routes/project/$ref/index.tsx
++++ b/apps/studio/routes/project/$ref/index.tsx
+@@ -1,6 +1,6 @@
+ import { createFileRoute } from '@tanstack/react-router'
+ 
+-import { ProjectHome } from '@/components/interfaces/ProjectHome/Home'
++import { MultibaseProjectHome as ProjectHome } from '@/components/interfaces/Multibase/MultibaseProjectHome'
+ import { ProjectLayoutWithAuth } from '@/components/layouts/ProjectLayout'
+ 
+ export const Route = createFileRoute('/project/$ref/')({

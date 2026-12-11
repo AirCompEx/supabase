@@ -1,0 +1,130 @@
+diff --git a/apps/studio/lib/api/apiWrapper.ts b/apps/studio/lib/api/apiWrapper.ts
+index e303247f..80fae8e8 100644
+--- a/apps/studio/lib/api/apiWrapper.ts
++++ b/apps/studio/lib/api/apiWrapper.ts
+@@ -4,6 +4,8 @@ import type { JwtPayload } from '@supabase/supabase-js'
+ import { IS_PLATFORM } from '../constants'
+ import { authenticateRequest } from './apiAuthenticate'
+ import { InvalidJsonError } from './apiHelpers'
++import { withProjectContext } from './multibase/context'
++import { ControlPlaneError } from './multibase/controlplane'
+ import { isStudioError } from '@/lib/errors/studio-errors'
+ 
+ type ApiMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'HEAD' | 'OPTIONS'
+@@ -80,8 +82,11 @@ export function createApiHandlers<M extends ApiMethod>(
+           claims = authResult
+         }
+ 
+-        return await handler({ request, params, claims })
++        return await withProjectContext(params.ref, () => handler({ request, params, claims }))
+       } catch (error) {
++        if (error instanceof ControlPlaneError) {
++          return Response.json({ error: { message: error.message } }, { status: error.status })
++        }
+         if (error instanceof InvalidJsonError) {
+           return Response.json({ error: { message: 'Invalid JSON' } }, { status: 400 })
+         }
+diff --git a/apps/studio/lib/api/self-hosted-admin.ts b/apps/studio/lib/api/self-hosted-admin.ts
+index 4eca179b..b40a37ee 100644
+--- a/apps/studio/lib/api/self-hosted-admin.ts
++++ b/apps/studio/lib/api/self-hosted-admin.ts
+@@ -1,5 +1,8 @@
+ import { createClient, SupabaseClient } from '@supabase/supabase-js'
+ 
++import { currentProject } from '@/lib/api/multibase/context'
++import { gatewayFetch } from '@/lib/api/multibase/project'
++
+ // Lazy admin client for self-hosted API routes under
+ // `routes/api/platform/{auth,storage}/**`. SUPABASE_URL and
+ // SUPABASE_SERVICE_KEY are only set on self-hosted deployments — the
+@@ -13,10 +16,30 @@ import { createClient, SupabaseClient } from '@supabase/supabase-js'
+ // which only happens inside the handler (i.e. on self-hosted where the env
+ // vars are set).
+ let _client: SupabaseClient | undefined
++// multibase: one admin client per project (its service key, reached through the gateway)
++const _projectClients = new Map<string, SupabaseClient>()
++
++function clientForRequest(): SupabaseClient {
++  const ctx = currentProject()
++  if (!ctx) {
++    _client ??= createClient(process.env.SUPABASE_URL!, process.env.SUPABASE_SERVICE_KEY!)
++    return _client
++  }
++  const cacheKey = `${ctx.ref}:${ctx.keys.service_role_key.slice(-12)}`
++  let client = _projectClients.get(cacheKey)
++  if (!client) {
++    client = createClient(ctx.project.url, ctx.keys.service_role_key, {
++      auth: { persistSession: false, autoRefreshToken: false },
++      global: { fetch: gatewayFetch(ctx.ref) },
++    })
++    if (_projectClients.size > 100) _projectClients.clear()
++    _projectClients.set(cacheKey, client)
++  }
++  return client
++}
+ 
+ export const selfHostedSupabaseAdmin = new Proxy({} as SupabaseClient, {
+   get(_target, prop) {
+-    _client ??= createClient(process.env.SUPABASE_URL!, process.env.SUPABASE_SERVICE_KEY!)
+-    return Reflect.get(_client, prop)
++    return Reflect.get(clientForRequest(), prop)
+   },
+ })
+diff --git a/apps/studio/lib/api/self-hosted/api-keys.ts b/apps/studio/lib/api/self-hosted/api-keys.ts
+index c2127a0b..39fc66db 100644
+--- a/apps/studio/lib/api/self-hosted/api-keys.ts
++++ b/apps/studio/lib/api/self-hosted/api-keys.ts
+@@ -2,6 +2,7 @@
+  * Both CLI and self-hosted inject the same env vars.
+  */
+ import { assertSelfHosted } from './util'
++import { currentProject } from '@/lib/api/multibase/context'
+ 
+ export type NonPlatformApiKey = {
+   name: string
+@@ -22,10 +23,11 @@ const SECRET_KEY_VISIBLE_PREFIX_LENGTH = 15
+ export function getNonPlatformApiKeys(): NonPlatformApiKey[] {
+   assertSelfHosted()
+ 
++  const projectKeys = currentProject()?.keys
+   const keys: NonPlatformApiKey[] = [
+     {
+       name: 'anon',
+-      api_key: process.env.SUPABASE_ANON_KEY ?? '',
++      api_key: projectKeys?.anon_key ?? process.env.SUPABASE_ANON_KEY ?? '',
+       id: 'anon',
+       type: 'legacy',
+       hash: '',
+@@ -34,7 +36,7 @@ export function getNonPlatformApiKeys(): NonPlatformApiKey[] {
+     },
+     {
+       name: 'service_role',
+-      api_key: process.env.SUPABASE_SERVICE_KEY ?? '',
++      api_key: projectKeys?.service_role_key ?? process.env.SUPABASE_SERVICE_KEY ?? '',
+       id: 'service_role',
+       type: 'legacy',
+       hash: '',
+diff --git a/apps/studio/lib/api/self-hosted/query.ts b/apps/studio/lib/api/self-hosted/query.ts
+index f1e4e53c..5cc5632f 100644
+--- a/apps/studio/lib/api/self-hosted/query.ts
++++ b/apps/studio/lib/api/self-hosted/query.ts
+@@ -3,6 +3,8 @@ import * as Sentry from '@sentry/react'
+ import { constructHeaders } from '../apiHelpers'
+ import { databaseErrorSchema, PgMetaDatabaseError, WrappedResult } from './types'
+ import { assertSelfHosted, encryptString, getConnectionString } from './util'
++import { getMultibaseConnectionString } from '../multibase/connection'
++import { isMultibase } from '../multibase/controlplane'
+ import { PG_META_URL } from '@/lib/constants/index'
+ 
+ export type QueryOptions = {
+@@ -25,7 +27,9 @@ export async function executeQuery<T = unknown>({
+ }: QueryOptions): Promise<WrappedResult<T[]>> {
+   assertSelfHosted()
+ 
+-  const connectionString = getConnectionString({ readOnly })
++  const connectionString = isMultibase()
++    ? await getMultibaseConnectionString({ readOnly })
++    : getConnectionString({ readOnly })
+   const connectionStringEncrypted = encryptString(connectionString)
+ 
+   const requestBody: { query: string; parameters?: unknown[] } = { query }

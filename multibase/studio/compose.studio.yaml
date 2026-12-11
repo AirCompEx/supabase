@@ -1,0 +1,68 @@
+# multibase Studio: snippet for the main thread to merge into compose.yaml (not a standalone file).
+#   - adds `studio` (the patched dashboard, built from ./studio) and `meta` (one shared pg-meta)
+#   - needs two new .env values (scripts/init-env.mjs): PG_META_CRYPTO_KEY (random, >= 32 chars)
+#   - needs the control plane to serve GET /api/projects/:ref/connection and `jwt_secret` in /keys
+#     (see studio/README.md "Control plane contract")
+#   - Caddy change is at the bottom as a comment
+services:
+  meta:
+    image: public.ecr.aws/supabase/postgres-meta:v0.100.0
+    restart: unless-stopped
+    environment:
+      PG_META_PORT: "8080"
+      # Studio encrypts each request's connection string with this key; meta decrypts it per request
+      # pg-meta names it CRYPTO_KEY, Studio names the same value PG_META_CRYPTO_KEY
+      CRYPTO_KEY: ${PG_META_CRYPTO_KEY:?run node scripts/init-env.mjs first}
+    networks:
+      - multibase-control
+    logging: *logging
+
+  studio:
+    build:
+      context: ./studio
+    image: multibase-studio:local
+    restart: unless-stopped
+    depends_on:
+      controlplane:
+        condition: service_healthy
+      meta:
+        condition: service_started
+    environment:
+      CONTROLPLANE_URL: http://controlplane:8080
+      CONTROLPLANE_TOKEN: ${CONTROLPLANE_TOKEN:?}
+      PG_META_CRYPTO_KEY: ${PG_META_CRYPTO_KEY:?}
+      STUDIO_PG_META_URL: http://meta:8080
+      # Studio reaches a project's Auth/Storage/REST through Caddy, selected by Host header
+      MULTIBASE_GATEWAY_URL: http://caddy
+      MULTIBASE_DOMAIN: ${MULTIBASE_DOMAIN:-localhost}
+      SUPABASE_PUBLIC_URL: http://studio.${MULTIBASE_DOMAIN:-localhost}
+    networks:
+      - multibase-control
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:3000/api/platform/profile').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    logging: *logging
+
+# caddy/Caddyfile: replace the studio.{$MULTIBASE_DOMAIN} block with
+#
+#   http://studio.{$MULTIBASE_DOMAIN} {
+#   	basic_auth {
+#   		{$DASHBOARD_USERNAME} {$DASHBOARD_PASSWORD_HASH}
+#   	}
+#   	# the control plane API stays at /api/projects* for scripts/test-e2e.mjs (token injected here)
+#   	@controlplane path /api/projects /api/projects/* /api/realtime/*
+#   	handle @controlplane {
+#   		reverse_proxy controlplane:8080 {
+#   			header_up Authorization "Bearer {$CONTROLPLANE_TOKEN}"
+#   		}
+#   	}
+#   	handle {
+#   		reverse_proxy studio:3000
+#   	}
+#   }
+#
+# Studio's own routes are /api/platform/*, /api/multibase/*, /api/ai/* ...; none starts with
+# /api/projects. Studio holds CONTROLPLANE_TOKEN itself and calls the control plane directly, so the
+# token injection above is only for the older ui/ and the e2e script.
