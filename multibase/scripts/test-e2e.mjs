@@ -301,6 +301,33 @@ try {
     return `status ${r.status}`;
   });
 
+  // F5: a new database is created closed (ALLOW_CONNECTIONS false) and opened only after PUBLIC lost CONNECT and its own roles got it
+  await check('database ACL: datallowconn is true, PUBLIC has no CONNECT, only the project roles (and pgbouncer) do', async () => {
+    for (const p of [A, B]) {
+      const d = `app_${p.ref}`;
+      eq(psql('postgres', `select datallowconn::text from pg_database where datname='${d}'`), 'true', `datallowconn of ${d}`);
+      eq(psql('postgres', `select count(*) from pg_database x, aclexplode(x.datacl) a where x.datname='${d}' and a.grantee = 0 and a.privilege_type = 'CONNECT'`), '0', `PUBLIC CONNECT on ${d}`);
+      const grantees = psql('postgres', `select string_agg(coalesce(r.rolname, '?'), ',' order by r.rolname) from pg_database x, aclexplode(x.datacl) a left join pg_roles r on r.oid = a.grantee where x.datname='${d}' and a.privilege_type = 'CONNECT' and a.grantee <> x.datdba`).split(',');
+      must(grantees.every((g) => g === 'pgbouncer' || g.endsWith(`_${p.ref}`)), `CONNECT grantees of ${d}: ${grantees.join(',')}`);
+      must(grantees.includes(`auth_${p.ref}`) && grantees.includes(`dash_${p.ref}`), `own roles lack CONNECT: ${grantees.join(',')}`);
+    }
+    eq(psql('postgres', "select count(*) from pg_database where datname ~ '^app_[a-z]{10}$' and not datallowconn"), '0', 'closed project databases left behind');
+    return 'A and B: open, no PUBLIC CONNECT, grantees are their own roles';
+  });
+
+  // F6: Studio asks for /graphql/v1; pg_graphql is not installed in the template, so the gateway says so instead of a bare 404
+  await check('graphql: /graphql/v1 answers a JSON 501 with CORS (pg_graphql not enabled), not a bare 404; unknown paths stay 404', async () => {
+    const r = await fetch(url(A, '/graphql/v1'), { method: 'POST', headers: jsonHeaders({ apikey: A.anon, authorization: `Bearer ${A.anon}`, origin: 'http://localhost:3000' }), body: '{"query":"{__typename}"}' });
+    const body = await r.json().catch(() => undefined);
+    eq(r.status, 501, 'POST /graphql/v1');
+    must(/json/.test(r.headers.get('content-type') ?? ''), `content-type ${r.headers.get('content-type')}`);
+    eq(r.headers.get('access-control-allow-origin'), '*', 'CORS on the graphql answer');
+    must(typeof body?.message === 'string' && body.message.includes('GraphQL'), `body ${JSON.stringify(body)}`);
+    eq((await http(url(A, '/graphql/v1/anything'), { method: 'POST', body: '{}' })).status, 501, 'sub-path');
+    eq((await http(url(A, '/no-such-service/v1'))).status, 404, 'unknown prefix is still 404');
+    return 'POST /graphql/v1 -> 501 application/json';
+  });
+
   await check('roles: no SET/USAGE path to a superuser or another project role; login-role list', async () => {
     const bad = psql('postgres', `select r.rolname || ' -> ' || s.rolname from pg_roles r, pg_roles s
       where r.rolname ~ '^(auth|pgrst|stor|rt|fn|dash|pool)_[a-z]{10}$'
@@ -519,6 +546,20 @@ try {
     return `OPTIONS x4 -> 204 with the function untouched (${base + 1} marker rows, all from the authorised calls); 6 methods + unknown name -> 401`;
   });
 
+  // F4: one temp file name per function used to make parallel deploys fail or interleave
+  await check('functions: 8 concurrent deploys of one name all succeed, the served source is exactly one of them, no temp file is left', async () => {
+    const put = (i) => `fetch('http://127.0.0.1:8080/api/projects/${A.ref}/functions/race',{method:'PUT',headers:{authorization:'Bearer '+process.env.CONTROLPLANE_TOKEN,'content-type':'text/plain'},body:'Deno.serve(() => new Response("v${i}"));'.repeat(200)}).then(r=>r.status)`;
+    const statuses = JSON.parse(inCp(`Promise.all([${Array.from({ length: 8 }, (_, i) => put(i)).join(',')}]).then(s=>console.log(JSON.stringify(s)))`));
+    eq(statuses.join(','), '200,200,200,200,200,200,200,200', 'concurrent PUT statuses');
+    const files = inCp(`console.log(require('fs').readdirSync('/functions-data/${A.ref}/race').join(','))`);
+    eq(files, 'index.ts', 'files in the function directory');
+    const src = inCp(`console.log(require('fs').readFileSync('/functions-data/${A.ref}/race/index.ts','utf8'))`);
+    const versions = new Set(src.match(/Response\("v\d"\)/g));
+    eq(versions.size, 1, `the stored source mixes versions: ${[...versions].join(',')}`);
+    eq(api('DELETE', `/api/projects/${A.ref}/functions/race`).status, 200, 'delete race function');
+    return `8x PUT 200, one file, one version (${[...versions][0]})`;
+  });
+
   await check('realtime: A broadcast + Postgres Changes work through its own tenant; A key on B is rejected', async () => {
     if (!REALTIME) return 'skipped: realtime not enabled in .env';
     psql(`app_${A.ref}`, 'create table public.rt_e2e(id serial primary key, v text); grant select on public.rt_e2e to anon; alter publication supabase_realtime add table public.rt_e2e');
@@ -546,6 +587,20 @@ try {
     return 'pause x3: 202,409,409; resume x3: 202,409,409; delete x2: 202,202 and the project is gone';
   });
 
+  // F1: the create task's completion used to write ACTIVE over a DELETING set by a DELETE that arrived meanwhile
+  await check('delete during create: the status never becomes ACTIVE after DELETING, and the project ends gone with nothing left', async () => {
+    const probe = await createProject('e2e-delete-during-create', { functions: false, storage: false, realtime: false });
+    eq(statusOf(probe), 'CREATING', 'status right after POST');
+    eq(api('DELETE', `/api/projects/${probe}`).status, 202, 'DELETE while CREATING');
+    const seen = [];
+    await waitFor('project gone', () => { const s = statusOf(probe); if (seen.at(-1) !== s) seen.push(s); return s === 'GONE' ? true : undefined; }, 300_000, 500);
+    must(!seen.includes('ACTIVE') && !seen.includes('FAILED'), `status sequence ${seen.join(' > ')}`);
+    eq(psql('postgres', `select count(*) from pg_database where datname='app_${probe}'`), '0', 'database');
+    eq(psql('postgres', `select count(*) from pg_roles where rolname like '%\\_${probe}'`), '0', 'roles');
+    eq(docker(['ps', '-aq', '--filter', `label=multibase.project=${probe}`]).out, '', 'containers');
+    return `status sequence: ${seen.join(' > ')}`;
+  });
+
   await check('functions router: the container label equals the sha256 of functions/main/index.ts (what the container loaded)',async () => {
     const want = createHash('sha256').update(readFileSync(join(root, 'functions/main/index.ts'))).digest('hex');
     eq(docker(['inspect', '-f', '{{index .Config.Labels "multibase.router"}}', `functions-${A.ref}`]).out, want, 'multibase.router label of functions-A');
@@ -561,6 +616,15 @@ try {
     await waitFor('pooler tenant of the paused project removed by the repair loop', () => (psql('_supabase', `select count(*) from _supavisor.tenants where external_id='${B.ref}'`) === '0' ? true : undefined), 30_000, 1000);
     await sleep(7000); // two more cycles: it must stay gone
     eq(psql('_supabase', `select count(*) from _supavisor.tenants where external_id='${B.ref}'`), '0', 'pooler tenant of a paused project after reconcile cycles');
+    // F3: retention covers PAUSED projects and runs at control-plane startup (not only on the daily interval)
+    const audit = (where) => Number(psql(`app_${B.ref}`, `select count(*) from auth.audit_log_entries where payload->>'e2e' = '${where}'`));
+    psql(`app_${B.ref}`, "insert into auth.audit_log_entries(instance_id, id, payload, created_at) values ('00000000-0000-0000-0000-000000000000', gen_random_uuid(), '{\"e2e\":\"old\"}', now() - interval '100 days'), ('00000000-0000-0000-0000-000000000000', gen_random_uuid(), '{\"e2e\":\"new\"}', now() - interval '1 day')");
+    eq(audit('old'), 1, 'old audit row inserted');
+    docker(['restart', CP]);
+    await waitFor('control plane back', () => { try { return api('GET', '/api/projects').status === 200; } catch { return false; } }, 90_000, 1000);
+    await waitFor('old audit row of the PAUSED project purged at startup', () => (audit('old') === 0 ? true : undefined), 90_000, 1000);
+    eq(audit('new'), 1, 'recent audit row kept');
+    eq(statusOf(B.ref), 'PAUSED', 'B still paused after the control plane restart');
     eq((await http(url(B, '/rest/v1/'))).status, 503, 'paused project');
     eq((await http(url(B, '/functions/v1/hello'), { headers: { apikey: B.anon } })).status, 503, 'paused project functions route');
     eq(docker(['inspect', '-f', '{{.State.Running}}', `functions-${B.ref}`]).out, 'false', 'functions container stopped while paused');

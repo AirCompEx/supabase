@@ -78,6 +78,18 @@ export function activeRoute(t: RouteTarget): CaddyRoute {
       ]),
     );
   }
+  // Studio and supabase-js call /graphql/v1 (upstream: Kong -> PostgREST /rpc/graphql through pg_graphql). pg_graphql is available in the
+  // image but not installed in the template and PostgREST exposes only `public`, so there is nothing to route to: answer a clear 501.
+  subroutes.push(
+    prefixRoute('/graphql/v1', [
+      {
+        handler: 'static_response',
+        status_code: 501,
+        headers: { 'Content-Type': ['application/json'] },
+        body: JSON.stringify({ message: 'GraphQL (pg_graphql) is not enabled in this Multibase stack', hint: 'the extension is not installed in the project template and PostgREST does not expose graphql_public' }),
+      },
+    ]),
+  );
   if (t.functions) subroutes.push(prefixRoute('/functions/v1', [strip('/functions/v1'), proxy(`functions-${t.ref}:9000`)]));
   if (t.realtime) {
     subroutes.push({

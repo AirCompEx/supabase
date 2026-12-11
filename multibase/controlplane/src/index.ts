@@ -4,7 +4,7 @@ import { loadConfig } from './config.js';
 import { createDb } from './db.js';
 import { Docker } from './docker.js';
 import { FunctionsStore } from './functions.js';
-import { purgeAuditLogs } from './erasure.js';
+import { runAuditPurge } from './erasure.js';
 import { HealthChecker } from './health.js';
 import { sleep } from './http.js';
 import { Provisioner } from './provision.js';
@@ -63,10 +63,11 @@ async function main(): Promise<void> {
       })
       .finally(() => { repairing = false; });
   }, 3_000);
-  setInterval(
-    () => void registry.list().then((rows) => purgeAuditLogs(db, rows.filter((r) => r.status === 'ACTIVE').map((r) => r.ref))).catch((e: unknown) => console.error(`[audit] ${String(e)}`)),
-    24 * 3600 * 1000,
-  );
+  // retention (90 days): once at startup, so restarts more frequent than the interval cannot starve it, then daily; every project whose
+  // database exists, paused ones included
+  const purgeAudit = (): void => void runAuditPurge(registry, db).catch((e: unknown) => console.error(`[audit] ${String(e)}`));
+  purgeAudit();
+  setInterval(purgeAudit, 24 * 3600 * 1000);
 }
 
 main().catch((err: unknown) => {

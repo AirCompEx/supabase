@@ -58,6 +58,13 @@ export class Registry {
     await this.db.registry.query('UPDATE projects SET status = $2, updated_at = now() WHERE ref = $1', [ref, status]);
   }
 
+  // Compare-and-set: moves the row only while it is still in `from`. Every completion of a background sequence (create, pause, resume,
+  // rollback) goes through this, so a DELETE accepted meanwhile (DELETING) is never overwritten. Returns whether the row moved.
+  async setStatusIf(ref: string, from: Status | Status[], to: Status): Promise<boolean> {
+    const res = await this.db.registry.query('UPDATE projects SET status = $3, updated_at = now() WHERE ref = $1 AND status = ANY($2::text[])', [ref, Array.isArray(from) ? from : [from], to]);
+    return (res.rowCount ?? 0) > 0;
+  }
+
   async setPooler(ref: string, pooler: 'off' | 'shared'): Promise<void> {
     await this.db.registry.query('UPDATE projects SET pooler = $2, updated_at = now() WHERE ref = $1', [ref, pooler]);
   }

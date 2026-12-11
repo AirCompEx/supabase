@@ -74,7 +74,7 @@ export async function reconcile(p: Provisioner): Promise<void> {
           case 'CREATING':
             log(`${row.ref} was mid-create: rolling back`);
             await p.teardown(current, secrets, { purgeObjects: false });
-            await registry.setStatus(row.ref, 'FAILED');
+            await registry.setStatusIf(row.ref, 'CREATING', 'FAILED');
             break;
           case 'FAILED':
             await p.teardown(current, secrets, { purgeObjects: false });
@@ -84,17 +84,17 @@ export async function reconcile(p: Provisioner): Promise<void> {
             await p.teardown(current, secrets, { purgeObjects: true });
             await registry.remove(row.ref);
             break;
+          // an interrupted pause/resume is finished by the same sequence the API runs, which settles in a stable status on failure too
           case 'PAUSING':
-            await p.stopRuntime(current);
-            await registry.setStatus(row.ref, 'PAUSED');
+            log(`${row.ref} was mid-pause: finishing`);
+            await p.runPause(row.ref);
             break;
           case 'RESUMING':
+            log(`${row.ref} was mid-resume: finishing`);
+            await p.runResume(row.ref);
+            break;
           case 'ACTIVE':
             await p.ensureRuntime(current, secrets);
-            if (current.status === 'RESUMING') {
-              await p.waitHealthy(current, secrets, 120_000);
-              await registry.setStatus(row.ref, 'ACTIVE');
-            }
             break;
           case 'PAUSED':
             await p.ensureDatabase(current, secrets); // the dash_ and pool_ roles and pgbouncer CONNECT exist even while paused (Studio's SQL tools keep working)

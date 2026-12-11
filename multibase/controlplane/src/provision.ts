@@ -148,27 +148,51 @@ export class Provisioner {
     try {
       await this.ensureRuntime(row, secrets);
       await this.waitHealthy(row, secrets, 120_000);
-      await this.deps.registry.setStatus(ref, 'ACTIVE');
-      log(`${ref} ACTIVE`);
+      // compare-and-set: a DELETE accepted while this ran (DELETING) must survive; its queued teardown runs next under the project lock
+      if (await this.deps.registry.setStatusIf(ref, 'CREATING', 'ACTIVE')) log(`${ref} ACTIVE`);
+      else log(`${ref} create finished but the project is no longer CREATING (delete requested); leaving the status`);
     } catch (err) {
       console.error(`[provision] create ${ref} failed, rolling back: ${err instanceof Error ? err.message : String(err)}`);
       await this.teardown(row, secrets, { purgeObjects: false }).catch((e: unknown) => console.error(`[provision] rollback of ${ref} incomplete: ${String(e)}`));
-      await this.deps.registry.setStatus(ref, 'FAILED');
+      await this.deps.registry.setStatusIf(ref, 'CREATING', 'FAILED');
     }
+  }
+
+  // A failed pause/resume must not strand the row in a transitional status (the API refuses every lifecycle call in those). It goes
+  // back to the status it came from, after a best-effort undo of the partial work so the runtime matches the status again; the next
+  // reconcile pass and a retry converge anyway because every step is idempotent. The error is rethrown for the caller to log.
+  private async settleBack(ref: string, from: Status, to: Status, undo: (row: ProjectRow) => Promise<void>): Promise<void> {
+    try {
+      const row = await this.deps.registry.get(ref);
+      if (row && row.status === from) await undo(row);
+    } catch (e) {
+      console.error(`[provision] undoing the partial ${from} of ${ref}: ${e instanceof Error ? e.message : String(e)}`);
+    }
+    await this.deps.registry.setStatusIf(ref, from, to);
   }
 
   async runPause(ref: string): Promise<void> {
     const row = await this.require(ref);
-    await this.stopRuntime(row);
-    await this.deps.registry.setStatus(ref, 'PAUSED');
+    try {
+      await this.stopRuntime(row);
+    } catch (err) {
+      await this.settleBack(ref, 'PAUSING', 'ACTIVE', (r) => this.ensureRuntime(r, this.deps.registry.secretsOf(r)));
+      throw err;
+    }
+    await this.deps.registry.setStatusIf(ref, 'PAUSING', 'PAUSED');
   }
 
   async runResume(ref: string): Promise<void> {
     const row = await this.require(ref);
     const secrets = this.deps.registry.secretsOf(row);
-    await this.ensureRuntime(row, secrets);
-    await this.waitHealthy(row, secrets, 120_000);
-    await this.deps.registry.setStatus(ref, 'ACTIVE');
+    try {
+      await this.ensureRuntime(row, secrets);
+      await this.waitHealthy(row, secrets, 120_000);
+    } catch (err) {
+      await this.settleBack(ref, 'RESUMING', 'PAUSED', (r) => this.stopRuntime(r));
+      throw err;
+    }
+    await this.deps.registry.setStatusIf(ref, 'RESUMING', 'ACTIVE');
   }
 
   async runDelete(ref: string): Promise<void> {
@@ -220,7 +244,9 @@ export class Provisioner {
         if (row.realtime !== 'off') await this.ensureRealtimeTemplate();
         for (let attempt = 1; ; attempt++) {
           try {
-            await admin.query(`CREATE DATABASE ${ident(database)} TEMPLATE multibase_template`);
+            // closed to everyone until the ACL below is final: a fresh copy carries the default PUBLIC CONNECT, and another project's role
+            // could otherwise connect in that window and keep its session after the REVOKE
+            await admin.query(`CREATE DATABASE ${ident(database)} TEMPLATE multibase_template ALLOW_CONNECTIONS false`);
             return;
           } catch (err) {
             if (attempt >= 10 || !/being accessed by other users/.test(String(err))) throw err;
@@ -255,6 +281,8 @@ export class Provisioner {
       for (const stmt of createRoleStatements(role, exists, parentSettings)) await admin.query(stmt);
     }
     for (const stmt of connectStatements(database, roles, row.pooler !== 'off' ? ['pgbouncer'] : [])) await admin.query(stmt);
+    // only now, with PUBLIC revoked and the project's roles granted. Always run (idempotent): it also opens a database a crash left closed.
+    await admin.query(`ALTER DATABASE ${ident(database)} WITH ALLOW_CONNECTIONS true`);
     // Roles that create objects in public get CREATE there (the stock image gives `postgres` only USAGE on public, measured) and the stock
     // default privileges, so PostgREST's roles see what they create, still subject to RLS:
     //   pool_<ref>: the owner's migrations through the pooler; dash_<ref>: Studio's table editor and SQL editor (also `postgres`, as the

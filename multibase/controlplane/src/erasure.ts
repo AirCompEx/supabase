@@ -3,7 +3,7 @@ import type { ProjectSecrets } from './crypto.js';
 import type { Db } from './db.js';
 import { projectHost } from './containers.js';
 import { httpCall } from './http.js';
-import type { ProjectRow } from './registry.js';
+import type { ProjectRow, Registry, Status } from './registry.js';
 import { dbName } from './roles.js';
 import { ident } from './sql.js';
 import type { StorageAdmin } from './storage.js';
@@ -58,6 +58,14 @@ export async function eraseUser(
   });
 
   return { storage_objects: storageObjects, auth_user_deleted: res.status === 200, auth_rows: authRows };
+}
+
+// Statuses whose database exists (and only needs a connection, not containers): paused projects keep audit entries too.
+const HAS_DATABASE: readonly Status[] = ['ACTIVE', 'PAUSED', 'PAUSING', 'RESUMING'];
+export const auditPurgeRefs = (rows: ProjectRow[]): string[] => rows.filter((r) => HAS_DATABASE.includes(r.status)).map((r) => r.ref);
+
+export async function runAuditPurge(registry: Pick<Registry, 'list'>, db: Db): Promise<void> {
+  await purgeAuditLogs(db, auditPurgeRefs(await registry.list()));
 }
 
 // Spec 5.3 / personal data item 3: audit-log entries older than 90 days are purged.

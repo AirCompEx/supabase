@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { REF_RE } from './sql.js';
@@ -39,7 +39,7 @@ export class FunctionsStore {
     const source = await readFile(this.mainSource, 'utf8');
     const had = await readFile(target, 'utf8').catch(() => undefined);
     if (had === source) return false;
-    await this.atomicWrite(target, source);
+    await this.serial(target, () => this.atomicWrite(target, source));
     return had !== undefined;
   }
 
@@ -48,17 +48,37 @@ export class FunctionsStore {
     return createHash('sha256').update(await readFile(this.mainSource)).digest('hex');
   }
 
+  // Writers of one path (a function, or a router) run one after another, in call order; other paths are independent.
+  private readonly chains = new Map<string, Promise<unknown>>();
+  private serial<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const run = (this.chains.get(key) ?? Promise.resolve()).then(fn, fn);
+    const tail = run.catch(() => undefined);
+    this.chains.set(key, tail);
+    void tail.then(() => {
+      if (this.chains.get(key) === tail) this.chains.delete(key);
+    });
+    return run;
+  }
+
+  // a unique temp name in the target's own directory (same filesystem, so rename is atomic), removed again if the write or rename fails
   private async atomicWrite(path: string, content: string): Promise<void> {
-    const tmp = `${path}.tmp`;
-    await writeFile(tmp, content, { mode: 0o644 });
-    await rename(tmp, path);
+    const tmp = `${path}.${randomBytes(6).toString('hex')}.tmp`;
+    try {
+      await writeFile(tmp, content, { mode: 0o644 });
+      await rename(tmp, path);
+    } catch (err) {
+      await rm(tmp, { force: true }).catch(() => undefined);
+      throw err;
+    }
   }
 
   async put(ref: string, name: string, source: string): Promise<void> {
     if (Buffer.byteLength(source) > MAX_FUNCTION_BYTES) throw new Error(`function source over ${MAX_FUNCTION_BYTES} bytes`);
     const dir = this.fnDir(ref, name);
-    await mkdir(dir, { recursive: true });
-    await this.atomicWrite(join(dir, 'index.ts'), source);
+    await this.serial(dir, async () => {
+      await mkdir(dir, { recursive: true });
+      await this.atomicWrite(join(dir, 'index.ts'), source);
+    });
   }
 
   async list(ref: string): Promise<FunctionInfo[]> {
@@ -81,15 +101,17 @@ export class FunctionsStore {
     return out;
   }
 
-  async remove(ref: string, name: string): Promise<boolean> {
+  remove(ref: string, name: string): Promise<boolean> {
     const dir = this.fnDir(ref, name);
-    try {
-      await stat(dir);
-    } catch {
-      return false;
-    }
-    await rm(dir, { recursive: true, force: true });
-    return true;
+    return this.serial(dir, async () => {
+      try {
+        await stat(dir);
+      } catch {
+        return false;
+      }
+      await rm(dir, { recursive: true, force: true });
+      return true;
+    });
   }
 
   async removeProject(ref: string): Promise<void> {
