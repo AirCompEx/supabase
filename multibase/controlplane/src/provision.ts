@@ -265,14 +265,37 @@ export class Provisioner {
     await db.admin.query(`COMMENT ON DATABASE multibase_template IS ${lit(marker)}`);
   }
 
+  private realtimeTenant(row: ProjectRow, secrets: ProjectSecrets) {
+    return { ref: row.ref, jwtSecret: secrets.jwt_secret, dbName: dbName(row.ref), dbUser: `rt_${row.ref}`, dbPassword: secrets.passwords.rt };
+  }
+
   async ensureRealtimeTenant(row: ProjectRow, secrets: ProjectSecrets): Promise<void> {
-    await this.deps.realtime.registerTenant({
-      ref: row.ref,
-      jwtSecret: secrets.jwt_secret,
-      dbName: dbName(row.ref),
-      dbUser: `rt_${row.ref}`,
-      dbPassword: secrets.passwords.rt,
-    });
+    await this.deps.realtime.registerTenant(this.realtimeTenant(row, secrets));
+  }
+
+  // Key rotation (scripts/rotate-realtime-key.mjs): after Realtime restarts with a new DB_ENC_KEY every stored tenant
+  // setting is unreadable, so each shared-realtime project's tenant is replaced from the registry's own secrets.
+  async reregisterRealtimeTenants(): Promise<{ registered: string[]; failed: { ref: string; error: string }[] }> {
+    if (!this.deps.cfg.realtimeEnabled) throw new ValidationError('realtime is not running in this stack (REALTIME_ENABLED=0)');
+    for (let i = 0; i < 30 && !(await this.deps.realtime.available()); i++) await sleep(2000);
+    if (!(await this.deps.realtime.available())) throw new ValidationError('realtime service is not reachable');
+    const registered: string[] = [];
+    const failed: { ref: string; error: string }[] = [];
+    for (const listed of await this.deps.registry.list()) {
+      if (listed.realtime === 'off') continue;
+      await this.locked(listed.ref, async () => {
+        const row = await this.deps.registry.get(listed.ref);
+        if (!row || row.realtime === 'off' || (row.status !== 'ACTIVE' && row.status !== 'PAUSED')) return;
+        try {
+          await this.deps.realtime.replaceTenant(this.realtimeTenant(row, this.deps.registry.secretsOf(row)));
+          registered.push(row.ref);
+        } catch (err) {
+          failed.push({ ref: row.ref, error: err instanceof Error ? err.message : String(err) });
+        }
+      });
+    }
+    log(`realtime tenants re-registered: ${registered.length} ok, ${failed.length} failed`);
+    return { registered, failed };
   }
 
   async stopRuntime(row: ProjectRow): Promise<void> {

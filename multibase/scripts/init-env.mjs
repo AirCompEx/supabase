@@ -47,6 +47,8 @@ const lines = [
   `REALTIME_API_JWT_SECRET=${hex(32)}`,
   `REALTIME_METRICS_JWT_SECRET=${hex(32)}`,
   `REALTIME_SECRET_KEY_BASE=${hex(32)}`,
+  // Realtime encrypts each tenant's stored database password with this; it must be exactly 16 bytes (AES-128), so 16 random alphanumerics
+  `REALTIME_DB_ENC_KEY=${alnum(16)}`,
   `DASHBOARD_USERNAME=${dashboardUser}`,
   `DASHBOARD_PASSWORD_HASH='${hash}'`,
   'MULTIBASE_DOMAIN=localhost',

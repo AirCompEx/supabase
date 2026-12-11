@@ -140,6 +140,13 @@ services:
     profiles: ["realtime"]
     image: public.ecr.aws/supabase/realtime:v2.181.0
     restart: unless-stopped
+    # the image's own entrypoint (tini -s -g -- /app/run.sh) and command, behind a key check
+    entrypoint:
+      - /bin/sh
+      - -c
+      - '[ "$${#DB_ENC_KEY}" -eq 16 ] || { echo "REALTIME_DB_ENC_KEY is missing or not 16 characters: run node scripts/rotate-realtime-key.mjs" >&2; exit 1; }; exec /usr/bin/tini -s -g -- /app/run.sh "$$@"'
+      - realtime
+    command: ["/app/bin/server"]
     depends_on:
       controlplane:
         condition: service_healthy
@@ -151,7 +158,9 @@ services:
       DB_PASSWORD: ${DB_SUPERUSER_PASSWORD}
       DB_NAME: postgres
       DB_AFTER_CONNECT_QUERY: SET search_path TO _realtime
-      DB_ENC_KEY: ${REALTIME_DB_ENC_KEY:-supabaserealtime}
+      # No default: the stock value is public. Compose interpolates profile-disabled services too, so `:?` here would break a
+      # stack without Realtime; the entrypoint below refuses to start Realtime without a 16-byte key instead (AES-128).
+      DB_ENC_KEY: ${REALTIME_DB_ENC_KEY:-}
       API_JWT_SECRET: ${REALTIME_API_JWT_SECRET:?}
       METRICS_JWT_SECRET: ${REALTIME_METRICS_JWT_SECRET:?}
       SECRET_KEY_BASE: ${REALTIME_SECRET_KEY_BASE:?}

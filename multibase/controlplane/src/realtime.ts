@@ -48,9 +48,8 @@ export class RealtimeAdmin {
     return data.map((t) => t.external_id);
   }
 
-  async registerTenant(t: RealtimeTenant): Promise<void> {
-    if (await this.hasTenant(t.ref)) return;
-    const res = await this.call('POST', '/api/tenants', undefined, {
+  private tenantBody(t: RealtimeTenant) {
+    return {
       tenant: {
         name: t.ref,
         external_id: t.ref,
@@ -73,8 +72,21 @@ export class RealtimeAdmin {
           },
         ],
       },
-    });
+    };
+  }
+
+  async registerTenant(t: RealtimeTenant): Promise<void> {
+    if (await this.hasTenant(t.ref)) return;
+    const res = await this.call('POST', '/api/tenants', undefined, this.tenantBody(t));
     if (res.status !== 201) throw new Error(`realtime register tenant ${t.ref} failed (${res.status}): ${res.body.slice(0, 300)}`);
+  }
+
+  // Create-or-update in place (PUT), so the stored settings (the tenant database password) are re-encrypted with Realtime's
+  // current DB_ENC_KEY. Not delete+register: DELETE decrypts the stored settings first and fails under a rotated key.
+  // Idempotent: PUT on an absent tenant creates it.
+  async replaceTenant(t: RealtimeTenant): Promise<void> {
+    const res = await this.call('PUT', `/api/tenants/${t.ref}`, undefined, this.tenantBody(t));
+    if (res.status !== 200 && res.status !== 201) throw new Error(`realtime update tenant ${t.ref} failed (${res.status}): ${res.body.slice(0, 300)}`);
   }
 
   async deleteTenant(ref: string): Promise<void> {

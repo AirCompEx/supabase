@@ -117,6 +117,9 @@ export async function buildServer(p: Provisioner): Promise<FastifyInstance> {
         return { anon_key: s.anon_key, service_role_key: s.service_role_key };
       });
 
+      // owner-run by scripts/rotate-realtime-key.mjs after DB_ENC_KEY changes; idempotent
+      api.post('/realtime/reregister', async () => p.reregisterRealtimeTenants());
+
       api.delete('/projects/:ref/users/:userId', { schema: { params: userParams } }, async (req) => {
         const { ref, userId } = req.params as { ref: string; userId: string };
         const row = await p.require(ref);
