@@ -43,11 +43,14 @@ export function projectRoles(ref: string, secrets: ProjectSecrets, flags: Servic
   if (flags.functions) roles.push({ name: `fn_${ref}`, password: secrets.passwords.fn, parent: 'service_role', connLimit: LIMITS.fn });
   // The owner's own apps, through the pooler: a project-scoped login with service_role's rights (server-side use; it bypasses RLS like the service key)
   if (flags.pooler) roles.push({ name: `pool_${ref}`, password: secrets.passwords.pool, parent: 'service_role', connLimit: LIMITS.pool });
+  // Studio's SQL and table editors, through the shared pg-meta: a member of postgres (not a superuser, spec 5.5). The control plane
+  // mints its connection string per request; Studio and meta never store it. Full access to this project's database by design.
+  roles.push({ name: `dash_${ref}`, password: secrets.passwords.dash, parent: 'postgres', connLimit: LIMITS.dash });
   return roles;
 }
 
 // Session caps per login role (budget: docs/measurements.md). PostgREST holds PGRST_DB_POOL=5 plus its schema-cache and health sessions.
-export const LIMITS = { auth: 8, pgrst: 10, stor: 10, rt: 12, fn: 4, pool: 10 } as const;
+export const LIMITS = { auth: 8, pgrst: 10, stor: 10, rt: 12, fn: 4, pool: 10, dash: 15 } as const;
 
 // every login role a project can ever own, whatever its flags, used to drop them all
 export const allRoleNames = (ref: string): string[] => ['auth', 'pgrst', 'stor', 'rt', 'fn', 'dash', 'pool'].map((p) => `${p}_${ref}`);
@@ -55,7 +58,9 @@ export const PROJECT_ROLE_RE = '^(auth|pgrst|stor|rt|fn|dash|pool)_[a-z]{10}$';
 
 // GUCs whose stored value is a list that must be written back verbatim, not as one quoted string
 const LIST_GUCS = new Set(['search_path', 'session_preload_libraries', 'local_preload_libraries', 'shared_preload_libraries', 'temp_tablespaces']);
-const SAFE_VALUE = /^[A-Za-z0-9_$",. -]+$/;
+// the backslash is there because the stock image stores postgres's search_path as `"\$user", public, extensions` (a shell-escaped
+// dollar that reached the catalog); it is copied as stored, and a backslash is not an escape inside a quoted identifier
+const SAFE_VALUE = /^[A-Za-z0-9_$",.\\ -]+$/;
 
 // "name=value" entries as stored in pg_db_role_setting.setconfig
 export function settingStatement(role: string, entry: string): string {

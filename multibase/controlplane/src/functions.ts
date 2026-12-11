@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { REF_RE } from './sql.js';
@@ -40,6 +41,11 @@ export class FunctionsStore {
     if (had === source) return false;
     await this.atomicWrite(target, source);
     return had !== undefined;
+  }
+
+  // sha256 of the router source init() puts on the volume: what a container started now will load
+  async routerHash(): Promise<string> {
+    return createHash('sha256').update(await readFile(this.mainSource)).digest('hex');
   }
 
   private async atomicWrite(path: string, content: string): Promise<void> {

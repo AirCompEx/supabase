@@ -9,7 +9,7 @@ Spec: `docs/superpowers/specs/2026-12-11-multibase-design.md` section 6.
 | Patches to upstream files | `patches/0001..0003` (`git apply`) |
 | New files (no merge conflicts) | `overlay/` (copied over the tree) |
 | Image | `Dockerfile` (fetches the pinned commit, applies both, then builds with upstream's own stages) |
-| Compose + Caddy snippet | `compose.studio.yaml` (for the main thread to merge) |
+| Compose + Caddy | merged into `../compose.yaml` (`meta`, `studio`) and `../caddy/Caddyfile`; `compose.studio.yaml` is the historical snippet |
 | Mock control plane + mock gateway | `dev/mock-controlplane.mjs` |
 | Regenerate patches/overlay | `scripts/export-from-worktree.sh <patched-upstream-worktree>` |
 
@@ -29,12 +29,14 @@ Studio switches to multi-project mode when `CONTROLPLANE_URL` is set (without it
 ## Control plane contract used
 
 Existing: `GET/POST /api/projects`, `GET/DELETE /api/projects/:ref`, `POST .../pause|resume`, `GET .../health`, `GET .../keys`.
-Requested additions (the mock implements them):
+Added with the integration (the control plane implements them, the mock mirrors them):
 
 | Endpoint | Returns |
 |---|---|
-| `GET /api/projects/:ref/connection` | `{ "connection_string": "postgresql://dash_<ref>:<url-encoded password>@db:5432/app_<ref>" }`, minted per call from `secrets`, 404 for an unknown ref |
-| `GET /api/projects/:ref/keys` | add `jwt_secret` next to `anon_key` and `service_role_key` (Studio shows it blank until then) |
+| `GET /api/projects/:ref/connection` | `{ "connection_string": "postgresql://dash_<ref>:<url-encoded password>@db:5432/app_<ref>" }`, minted per call from `secrets`; 404 unknown ref, 409 unless the project is `ACTIVE`, 503 while the role has no password yet |
+| `GET /api/projects/:ref/keys` | `jwt_secret` next to `anon_key` and `service_role_key` |
+
+`dash_<ref>` (control plane, spec 5.5): LOGIN, member of `postgres` (INHERIT, SET), `postgres`'s role-level settings copied, `CONNECT` on its own `app_<ref>` only, 15 sessions max. The stock image gives `postgres` only USAGE on `public`, so the control plane also grants `dash_<ref>` `CREATE` on `public` and the stock default privileges (tables it creates are visible to `anon`/`authenticated`/`service_role`, still behind RLS). A paused project has no dashboard database tools: `/connection` answers 409 until it is resumed.
 
 ## Environment (studio container)
 
@@ -43,11 +45,11 @@ Requested additions (the mock implements them):
 ## Known limits (v1)
 
 - SQL snippets are one folder for all projects (upstream stores them in a single directory); not per project.
-- `readOnly` pg-meta callers (AI assistant, MCP) get a session defaulting to read-only transactions, not a separate role.
-- Edge Functions, logs/analytics, Realtime inspector, branching, billing, usage pages are not wired; they show their self-hosted empty state or an error.
+- `readOnly` pg-meta callers (AI assistant, MCP) get a session defaulting to read-only transactions, not a separate role. Read-only is a convenience, the boundary is the per-project role: the SQL text can switch the default off, and `dash_<ref>` has full access to its own database (the owner has the SQL editor anyway). A stricter read-only role would be a separate `dash_ro_<ref>` role, not built.
+- Edge Functions (the page shows the stock self-hosted hint, not the project's functions: deploy through the control plane API), logs/analytics, branching, billing, usage and Database > Backups ("Failed to retrieve scheduled backups": multibase has no backups) are not wired. The Realtime inspector works (it joins the project's own Realtime tenant).
 - The AI assistant / MCP route (`/api/mcp`, `/api/ai/*`) still use single-project constants and are not project-aware.
-- Stock Studio runs SQL on any POST to `/api/platform/pg-meta/<ref>/query` with no CSRF check (upstream behaviour); the gateway's basic auth is the only guard. Consider rejecting cross-site POSTs in Caddy (`@xsite header Sec-Fetch-Site cross-site`).
-- A paused project keeps its database, so the SQL/Table tools keep working while paused; the API answers 503.
+- Stock Studio runs SQL on any POST to `/api/platform/pg-meta/<ref>/query` with no CSRF check (upstream behaviour), and a browser re-sends the cached Basic credentials cross-site. `caddy/Caddyfile` therefore refuses EVERY non-GET/HEAD/OPTIONS request on `studio.<domain>` with 403 when `Sec-Fetch-Site` is `cross-site` or `same-site`, or when that header is absent and `Origin` is not this host (checked before the login, so `scripts/test-e2e.mjs` tests it without the password). Requests with neither header (curl, scripts) pass on to the login. The overlay routes keep their own `rejectCrossSite` as a second layer. Studio on a published test port bypasses Caddy: do not publish it.
+- A paused project keeps its database, but the control plane serves `/connection` for ACTIVE projects only, so the dashboard's database tools are off while paused (the project home says so); the API answers 503.
 
 ## Updating Studio
 

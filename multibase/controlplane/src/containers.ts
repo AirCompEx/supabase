@@ -68,14 +68,17 @@ export const functionsName = (ref: string): string => `functions-${ref}`;
 
 // Edge Functions (spec 5.2): always a per-project container. Its source is the project's own sub-directory of the functions
 // volume (read-only here; the control plane is the only writer). It connects as fn_<ref> (service_role only), never postgres.
-export function functionsSpec(cfg: Config, ref: string, s: ProjectSecrets): ContainerSpec {
+// routerHash: sha256 of the router source the container loads at start; in the stamp, so a container started with another router is replaced
+export function functionsSpec(cfg: Config, ref: string, s: ProjectSecrets, routerHash?: string): ContainerSpec {
   const host = projectHost(cfg, ref);
   return {
+    stampExtra: routerHash,
     name: functionsName(ref),
     image: cfg.functionsImage,
     network: APPS_NETWORK,
     memoryBytes: 512 * 1024 * 1024,
-    labels: { 'multibase.project': ref, 'multibase.service': 'functions' },
+    // multibase.router: informational (tests and `docker inspect` can see which router the container loaded); the stamp carries the decision
+    labels: { 'multibase.project': ref, 'multibase.service': 'functions', ...(routerHash ? { 'multibase.router': routerHash } : {}) },
     cmd: ['start', '--main-service', '/home/deno/functions/main', '-p', '9000', '--user-worker-request-idle-timeout', '150000'],
     // the project's public URL must work from inside the container: *.localhost would resolve to the container itself,
     // so the name points at the host, where Caddy publishes port 80
@@ -93,13 +96,13 @@ export function functionsSpec(cfg: Config, ref: string, s: ProjectSecrets): Cont
 }
 
 // auth + rest always; functions when the project's flag says so
-export const containersFor = (cfg: Config, ref: string, s: ProjectSecrets, functions: boolean): ContainerSpec[] => [
+export const containersFor = (cfg: Config, ref: string, s: ProjectSecrets, functions: boolean, routerHash?: string): ContainerSpec[] => [
   ...projectContainers(cfg, ref, s),
-  ...(functions ? [functionsSpec(cfg, ref, s)] : []),
+  ...(functions ? [functionsSpec(cfg, ref, s, routerHash)] : []),
 ];
 
 export const SPEC_LABEL = 'multibase.spec';
 
 // fingerprint of everything that defines a container, so reconcile can tell when an upgrade changed it
 export const specStamp = (spec: ContainerSpec): string =>
-  createHash('sha256').update(JSON.stringify([spec.image, spec.env, spec.cmd, spec.extraHosts, spec.volumeMounts, spec.memoryBytes, spec.network])).digest('hex').slice(0, 16);
+  createHash('sha256').update(JSON.stringify([spec.image, spec.env, spec.cmd, spec.extraHosts, spec.volumeMounts, spec.memoryBytes, spec.network, ...(spec.stampExtra === undefined ? [] : [spec.stampExtra])])).digest('hex').slice(0, 16);

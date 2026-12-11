@@ -122,12 +122,23 @@ export async function buildServer(p: Provisioner): Promise<FastifyInstance> {
         return {
           anon_key: s.anon_key,
           service_role_key: s.service_role_key,
+          // Studio shows it (JWT settings) and signs its own short-lived tokens with it
+          jwt_secret: s.jwt_secret,
           // owner's apps connect through the shared pooler (transaction mode, loopback only): <role>.<ref> selects the tenant
           db_connection_string:
             row.pooler === 'off' || !s.passwords.pool
               ? null
               : `postgres://pool_${row.ref}.${row.ref}:${encodeURIComponent(s.passwords.pool)}@${cfg.poolerPublicHost}:${cfg.poolerPublicPort}/app_${row.ref}`,
         };
+      });
+
+      // Studio's per-request database login (spec 5.5, dash_<ref>): minted from the encrypted secrets on every call, never stored by the caller
+      api.get('/projects/:ref/connection', { schema: { params: refParams } }, async (req, reply) => {
+        const row = await p.require((req.params as { ref: string }).ref);
+        if (row.status !== 'ACTIVE') throw new ConflictError(`project is ${row.status}; the database login is served for ACTIVE projects only`);
+        const password = registry.secretsOf(row).passwords.dash;
+        if (!password) return reply.code(503).send({ error: 'the project has no dashboard role yet; the control plane is still starting', code: 'unavailable' });
+        return { connection_string: `postgresql://dash_${row.ref}:${encodeURIComponent(password)}@db:5432/app_${row.ref}` };
       });
 
       // Edge Functions: the body of PUT is the function's TypeScript source, as is (any content type but JSON)

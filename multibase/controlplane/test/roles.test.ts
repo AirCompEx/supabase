@@ -1,20 +1,36 @@
 import { describe, expect, it } from 'vitest';
 import { newProjectSecrets } from '../src/crypto.js';
-import { allRoleNames, connectStatements, createRoleStatements, projectRoles, settingStatement } from '../src/roles.js';
+import { allRoleNames, connectStatements, createRoleStatements, PROJECT_ROLE_RE, projectRoles, settingStatement } from '../src/roles.js';
 import { ident, readSqlStatements } from '../src/sql.js';
 
 const ref = 'abcdefghij';
 
 describe('project roles (spec 5.5)', () => {
-  it('creates auth and pgrst roles, plus stor only with storage', () => {
+  it('creates auth, pgrst and dash roles, plus stor only with storage', () => {
     const s = newProjectSecrets();
-    expect(projectRoles(ref, s, { storage: false, realtime: false, functions: false }).map((r) => r.name)).toEqual([`auth_${ref}`, `pgrst_${ref}`]);
+    expect(projectRoles(ref, s, { storage: false, realtime: false, functions: false }).map((r) => r.name)).toEqual([`auth_${ref}`, `pgrst_${ref}`, `dash_${ref}`]);
     expect(projectRoles(ref, s, { storage: true, realtime: false, functions: false }).map((r) => [r.name, r.parent])).toContainEqual([`stor_${ref}`, 'supabase_storage_admin']);
   });
 
-  it('never grants a superuser or postgres as parent', () => {
-    const roles = projectRoles(ref, newProjectSecrets(), { storage: true, realtime: false, functions: false });
-    for (const r of roles) expect(['supabase_admin', 'postgres']).not.toContain(r.parent);
+  it('never grants a superuser as parent; postgres only to dash_<ref>', () => {
+    const roles = projectRoles(ref, newProjectSecrets(), { storage: true, realtime: true, functions: true, pooler: true });
+    for (const r of roles) expect(r.parent).not.toBe('supabase_admin');
+    expect(roles.filter((r) => r.parent === 'postgres').map((r) => r.name)).toEqual([`dash_${ref}`]);
+  });
+
+  it('dash_<ref>: LOGIN member of postgres with INHERIT and SET, postgres role settings copied, connection cap, CONNECT granted', () => {
+    const secrets = newProjectSecrets();
+    const roles = projectRoles(ref, secrets, { storage: false, realtime: false, functions: false });
+    const dash = roles.find((r) => r.name === `dash_${ref}`)!;
+    expect(dash.password).toBe(secrets.passwords.dash);
+    expect(dash.connLimit).toBeGreaterThan(0);
+    const stmts = createRoleStatements(dash, false, ['search_path="$user", public, extensions']);
+    expect(stmts[0]).toMatch(/^CREATE ROLE "dash_abcdefghij" LOGIN CONNECTION LIMIT \d+ PASSWORD '/);
+    expect(stmts[1]).toBe('GRANT "postgres" TO "dash_abcdefghij" WITH INHERIT TRUE, SET TRUE');
+    expect(stmts).toContain('ALTER ROLE "dash_abcdefghij" SET search_path TO "$user", public, extensions');
+    expect(connectStatements(`app_${ref}`, roles)).toContain(`GRANT CONNECT ON DATABASE "app_${ref}" TO "dash_${ref}"`);
+    expect(allRoleNames(ref)).toContain(`dash_${ref}`);
+    expect(PROJECT_ROLE_RE).toContain('dash');
   });
 
   it('grants the parent with INHERIT and SET and copies settings', () => {
@@ -34,6 +50,8 @@ describe('project roles (spec 5.5)', () => {
   it('writes list-valued stock settings back verbatim', () => {
     expect(settingStatement(`pgrst_${ref}`, 'session_preload_libraries=supautils, safeupdate')).toBe(`ALTER ROLE "pgrst_${ref}" SET session_preload_libraries TO supautils, safeupdate`);
     expect(settingStatement(`pgrst_${ref}`, 'search_path="$user", public, extensions')).toContain('TO "$user", public, extensions');
+    // what the stock image really stores for postgres (measured 2026-12-11): a literal backslash before the dollar
+    expect(settingStatement(`dash_${ref}`, 'search_path="\\$user", public, extensions')).toBe(`ALTER ROLE "dash_${ref}" SET search_path TO "\\$user", public, extensions`);
     expect(() => settingStatement(`pgrst_${ref}`, 'search_path=x; drop table y')).toThrow();
   });
 

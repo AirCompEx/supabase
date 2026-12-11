@@ -3,6 +3,7 @@
 // The control-plane API is called through `docker exec` into the controlplane container, so no secret is read or printed here;
 // the dashboard path (Caddy basic auth) is checked too when DASHBOARD_PASSWORD is set in the environment.
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { dirname, join } from 'node:path';
@@ -179,6 +180,51 @@ try {
     eq(out, '401', 'GET /api/projects without bearer');
   });
 
+  // The CSRF rule sits before basic auth in the Caddyfile, so it is testable without the password: a refused request is 403, one that
+  // passes the rule meets the login (401). Browsers attach the Basic credentials cross-site on their own; curl and scripts send neither header.
+  await check('dashboard CSRF: state-changing requests with a cross-site / same-site / foreign-Origin header are 403 on every route; same-origin and header-less pass the rule', async () => {
+    const studio = 'http://studio.localhost';
+    const send = (method, path, headers = {}) => http(studio + path, { method, headers, body: method === 'POST' || method === 'DELETE' ? '{}' : undefined });
+    const paths = ['/api/projects', '/api/platform/pg-meta/abcdefghij/query', '/api/multibase/projects', '/api/platform/projects/abcdefghij/pause'];
+    for (const path of paths) {
+      for (const site of ['cross-site', 'same-site']) eq((await send('POST', path, { 'sec-fetch-site': site })).status, 403, `POST ${path} Sec-Fetch-Site: ${site}`);
+      eq((await send('POST', path, { origin: 'http://evil.example' })).status, 403, `POST ${path} foreign Origin, no Sec-Fetch-Site`);
+      eq((await send('POST', path, { origin: 'null' })).status, 403, `POST ${path} Origin: null`);
+      eq((await send('POST', path, { 'sec-fetch-site': 'same-origin' })).status, 401, `POST ${path} same-origin reaches the login`);
+      eq((await send('POST', path, { 'sec-fetch-site': 'none' })).status, 401, `POST ${path} Sec-Fetch-Site: none reaches the login`);
+      eq((await send('POST', path, { origin: 'http://studio.localhost' })).status, 401, `POST ${path} own Origin reaches the login`);
+      eq((await send('POST', path)).status, 401, `POST ${path} with neither header reaches the login`);
+    }
+    for (const method of ['PUT', 'PATCH', 'DELETE']) eq((await send(method, '/api/platform/projects/abcdefghij', { 'sec-fetch-site': 'cross-site' })).status, 403, `${method} cross-site`);
+    // reads are not state-changing: the rule leaves them to the login
+    eq((await send('GET', '/api/projects', { 'sec-fetch-site': 'cross-site' })).status, 401, 'GET cross-site is not blocked by the rule');
+    eq((await send('OPTIONS', '/api/projects', { 'sec-fetch-site': 'cross-site' })).status, 401, 'OPTIONS cross-site is not blocked by the rule');
+    const pw = process.env.DASHBOARD_PASSWORD;
+    if (!pw) return `${paths.length} routes x 7 header cases + 3 methods; with DASHBOARD_PASSWORD the logged-in path is checked too`;
+    const auth = 'Basic ' + Buffer.from(`${envFile.DASHBOARD_USERNAME ?? 'admin'}:${pw}`).toString('base64');
+    eq((await send('POST', '/api/projects/zzzzzzzzzz/pause', { authorization: auth, 'sec-fetch-site': 'cross-site' })).status, 403, 'authenticated cross-site POST');
+    eq((await send('POST', '/api/projects/zzzzzzzzzz/pause', { authorization: auth, 'sec-fetch-site': 'same-origin' })).status, 404, 'authenticated same-origin POST reaches the control plane (404 unknown project)');
+    return 'with and without the password';
+  });
+
+  await check('studio: container healthy, meta up, and its project list equals the control plane list through the compose network', async () => {
+    const studio = containerOf('studio');
+    const meta = containerOf('meta');
+    must(studio && meta, 'studio and meta containers must be running (docker compose up -d --build)');
+    eq(docker(['inspect', '-f', '{{.State.Health.Status}}', studio]).out, 'healthy', 'studio health');
+    eq(docker(['inspect', '-f', '{{.State.Running}}', meta]).out, 'true', 'meta running');
+    // from the control plane container (multibase-control, like Caddy): Studio answers without any credentials, so it must not be published
+    const code = `fetch('http://studio:3000/api/platform/projects').then(async (r) => console.log(JSON.stringify({ status: r.status, body: await r.text() })))`;
+    const got = JSON.parse(inCp(code));
+    eq(got.status, 200, 'studio /api/platform/projects');
+    const fromStudio = JSON.parse(got.body).map((p) => p.ref).sort();
+    const fromCp = api('GET', '/api/projects').json.map((p) => p.ref).sort();
+    eq(fromStudio.join(','), fromCp.join(','), 'project refs, Studio vs control plane');
+    must(fromCp.length >= 1, 'no project at all (the comparison would be vacuous)');
+    eq(docker(['port', studio]).out, '', 'studio must not publish a host port');
+    return `${fromCp.length} project(s) in both`;
+  });
+
   await check('create projects A and B (API, 202) and wait ACTIVE + healthy', async () => {
     A.ref = await createProject('e2e-a', {});
     B.ref = await createProject('e2e-b', {});
@@ -264,9 +310,31 @@ try {
     const n = Number(psql('postgres', "select count(*) from pg_roles where rolname ~ '^(auth|pgrst|stor)_[a-z]{10}$'"));
     must(n >= 6, `expected >= 6 project roles, found ${n}`);
     const logins = psql('postgres', 'select rolname from pg_roles where rolcanlogin order by 1').split('\n');
-    const stray = logins.filter((r) => !/^(auth|pgrst|stor|rt|fn|pool)_[a-z]{10}$/.test(r) && !['supabase_admin', 'pgbouncer', 'multibase_cp'].includes(r));
+    const stray = logins.filter((r) => !/^(auth|pgrst|stor|rt|fn|dash|pool)_[a-z]{10}$/.test(r) && !['supabase_admin', 'pgbouncer', 'multibase_cp'].includes(r));
     eq(stray.join(','), '', 'unexpected LOGIN roles');
+    for (const ref of [A.ref, B.ref]) must(logins.includes(`dash_${ref}`), `dash_${ref} is not a LOGIN role`);
     return `${n} project roles, ${logins.length} login roles`;
+  });
+  await check('dash_<ref> + GET /connection: ACTIVE only, 404 unknown, role is a postgres member that reaches its own database and no other', async () => {
+    const c = api('GET', `/api/projects/${A.ref}/connection`);
+    eq(c.status, 200, 'connection');
+    const u = new URL(c.json.connection_string);
+    eq(`${u.protocol}//${decodeURIComponent(u.username)}:<pw>@${u.host}${u.pathname}`, `postgresql://dash_${A.ref}:<pw>@db:5432/app_${A.ref}`, 'connection string shape');
+    eq(api('GET', '/api/projects/zzzzzzzzzz/connection').status, 404, 'unknown ref');
+    eq(api('GET', `/api/projects/${A.ref}/keys`).json.jwt_secret?.length, 64, 'keys.jwt_secret');
+    eq(psql('postgres', `select rolsuper::text || ',' || rolconnlimit || ',' || pg_has_role('dash_${A.ref}', 'postgres', 'MEMBER') || ',' || pg_has_role('dash_${A.ref}', 'postgres', 'SET') from pg_roles where rolname = 'dash_${A.ref}'`), 'false,15,true,true', 'dash role: not a superuser, capped, member of postgres with SET');
+    const settingsOf = (role) => psql('postgres', `select coalesce((select setconfig::text from pg_db_role_setting rs where rs.setrole = r.oid and rs.setdatabase = 0), 'none') from pg_roles r where rolname = '${role}'`);
+    eq(settingsOf(`dash_${A.ref}`), settingsOf('postgres'), "dash role carries postgres's role-level settings");
+    must(settingsOf('postgres').includes('search_path'), 'postgres has a search_path setting to copy (the comparison would be vacuous)');
+    const login = { user: decodeURIComponent(u.username), password: decodeURIComponent(u.password), host: 'db', port: 5432 };
+    eq(psqlVia({ ...login, database: `app_${A.ref}`, sql: 'select current_database()' }).out, `app_${A.ref}`, 'dash_A on app_A');
+    const own = psqlVia({ ...login, database: `app_${A.ref}`, sql: 'select count(*) from auth.users' });
+    must(own.code === 0, `dash_A cannot read auth.users of its own project: ${own.err.slice(0, 200)}`);
+    const cross = psqlVia({ ...login, database: `app_${B.ref}`, sql: 'select 1' });
+    must(cross.code !== 0 && /permission denied for database/.test(cross.err), `dash_A on app_B: ${cross.err.slice(0, 200)}`);
+    const sup = psqlVia({ ...login, database: `app_${A.ref}`, sql: 'set role supabase_admin' });
+    must(sup.code !== 0 && /permission denied/.test(sup.err), `dash_A SET ROLE supabase_admin: ${sup.err.slice(0, 200)}`);
+    return 'dash_A: app_A yes, app_B refused, no superuser path';
   });
   await check('roles: SET ROLE supabase_admin fails; A role cannot connect to app_B; no superuser password in project containers', async () => {
     const uri = JSON.parse(docker(['inspect', `rest-${A.ref}`]).out)[0].Config.Env.find((e) => e.startsWith('PGRST_DB_URI=')).slice(13);
@@ -460,6 +528,28 @@ try {
     const cross = await wsSession(B.ref, A.anon, undefined, 4000);
     must(!cross.includes('joined'), `A's anon key joined a channel on B: ${cross.join(',')}`);
     return `A: ${got.join(',')}; A key on B: ${cross.join(',') || 'nothing'}`;
+  });
+
+  await check('race: concurrent pause/resume/delete calls are check-and-set (exactly one passes)', async () => {
+    // both requests leave the control plane container at once, so they hit the API in the same instant
+    const both = (path, n = 2) => JSON.parse(inCp(`const f=()=>fetch('http://127.0.0.1:8080${path}',{method:'POST',headers:{authorization:'Bearer '+process.env.CONTROLPLANE_TOKEN}}).then(r=>r.status);Promise.all(Array.from({length:${n}},f)).then(s=>console.log(JSON.stringify(s)))`)).sort();
+    const probe = await createProject('e2e-race', { functions: false, storage: false, realtime: false });
+    await waitStatus(probe, 'ACTIVE', 240_000);
+    eq(both(`/api/projects/${probe}/pause`, 3).join(','), '202,409,409', 'three concurrent pause calls');
+    await waitStatus(probe, 'PAUSED', 60_000);
+    eq(both(`/api/projects/${probe}/resume`, 3).join(','), '202,409,409', 'three concurrent resume calls');
+    await waitStatus(probe, 'ACTIVE', 180_000);
+    const del = JSON.parse(inCp(`const f=()=>fetch('http://127.0.0.1:8080/api/projects/${probe}',{method:'DELETE',headers:{authorization:'Bearer '+process.env.CONTROLPLANE_TOKEN}}).then(r=>r.status);Promise.all([f(),f()]).then(s=>console.log(JSON.stringify(s)))`));
+    eq(del.join(','), '202,202', 'two concurrent deletes both answer 202');
+    await waitStatus(probe, 'GONE', 180_000);
+    eq(psql('postgres', `select count(*) from pg_roles where rolname like '%\\_${probe}'`), '0', 'roles of the raced project');
+    return 'pause x3: 202,409,409; resume x3: 202,409,409; delete x2: 202,202 and the project is gone';
+  });
+
+  await check('functions router: the container label equals the sha256 of functions/main/index.ts (what the container loaded)',async () => {
+    const want = createHash('sha256').update(readFileSync(join(root, 'functions/main/index.ts'))).digest('hex');
+    eq(docker(['inspect', '-f', '{{index .Config.Labels "multibase.router"}}', `functions-${A.ref}`]).out, want, 'multibase.router label of functions-A');
+    return want.slice(0, 12);
   });
 
   await check('pause -> 503 -> resume -> 200', async () => {

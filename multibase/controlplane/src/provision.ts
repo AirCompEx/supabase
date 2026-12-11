@@ -7,7 +7,7 @@ import type { Docker } from './docker.js';
 import { authName, containersFor, functionsName, projectHost, restName, SPEC_LABEL, specStamp } from './containers.js';
 import type { HealthChecker } from './health.js';
 import { sleep } from './http.js';
-import type { ProjectRow, Registry } from './registry.js';
+import type { ProjectRow, Registry, Status } from './registry.js';
 import { allRoleNames, connectStatements, createRoleStatements, dbName, projectRoles } from './roles.js';
 import { ident, lit } from './sql.js';
 import type { FunctionsStore } from './functions.js';
@@ -52,6 +52,8 @@ const log = (msg: string): void => console.log(`[provision] ${msg}`);
 
 export class Provisioner {
   private readonly perProject = new Map<string, Mutex>();
+  private readonly transitions = new Map<string, Mutex>();
+  private readonly deleting = new Set<string>();
   // CREATE DATABASE ... TEMPLATE fails while the template has another session, so creations are serialised
   private readonly templateLock = new Mutex();
 
@@ -83,26 +85,48 @@ export class Provisioner {
     return row;
   }
 
+  // Check-and-set of the status under the project's transition lock, so two concurrent calls cannot both pass the check.
+  // This is a second, short lock per project, not the long `locked` one: a create/resume holds that for minutes, and a pause or
+  // delete arriving then must answer 409 (or flip the status) at once instead of hanging until the create ends.
+  private transition<T>(ref: string, fn: () => Promise<T>): Promise<T> {
+    let m = this.transitions.get(ref);
+    if (!m) {
+      m = new Mutex();
+      this.transitions.set(ref, m);
+    }
+    return m.run(fn);
+  }
+
+  private async moveFrom(ref: string, from: Status, to: Status, verb: string): Promise<void> {
+    await this.transition(ref, async () => {
+      const row = await this.require(ref);
+      if (row.status !== from) throw new ConflictError(`cannot ${verb} a project in status ${row.status}`);
+      await this.deps.registry.setStatus(ref, to);
+    });
+  }
+
   async pause(ref: string): Promise<ProjectRow> {
-    const row = await this.require(ref);
-    if (row.status !== 'ACTIVE') throw new ConflictError(`cannot pause a project in status ${row.status}`);
-    await this.deps.registry.setStatus(ref, 'PAUSING');
+    await this.moveFrom(ref, 'ACTIVE', 'PAUSING', 'pause');
     this.background(ref, 'pause', () => this.runPause(ref));
     return this.require(ref);
   }
 
   async resume(ref: string): Promise<ProjectRow> {
-    const row = await this.require(ref);
-    if (row.status !== 'PAUSED') throw new ConflictError(`cannot resume a project in status ${row.status}`);
-    await this.deps.registry.setStatus(ref, 'RESUMING');
+    await this.moveFrom(ref, 'PAUSED', 'RESUMING', 'resume');
     this.background(ref, 'resume', () => this.runResume(ref));
     return this.require(ref);
   }
 
   async delete(ref: string): Promise<ProjectRow> {
-    const row = await this.require(ref);
-    if (row.status !== 'DELETING') await this.deps.registry.setStatus(ref, 'DELETING');
-    this.background(ref, 'delete', () => this.runDelete(ref));
+    const queue = await this.transition(ref, async () => {
+      const row = await this.require(ref);
+      if (row.status !== 'DELETING') await this.deps.registry.setStatus(ref, 'DELETING');
+      // one delete sequence at a time per project; a project stuck in DELETING (a failed purge) is retried by the next call
+      if (this.deleting.has(ref)) return false;
+      this.deleting.add(ref);
+      return true;
+    });
+    if (queue) this.background(ref, 'delete', () => this.runDelete(ref).finally(() => this.deleting.delete(ref)));
     return this.require(ref);
   }
 
@@ -231,32 +255,39 @@ export class Provisioner {
       for (const stmt of createRoleStatements(role, exists, parentSettings)) await admin.query(stmt);
     }
     for (const stmt of connectStatements(database, roles, row.pooler !== 'off' ? ['pgbouncer'] : [])) await admin.query(stmt);
-    if (row.pooler !== 'off') {
-      // the owner's migrations run as pool_<ref>: it may create objects in public, and gets the stock default privileges
-      // (what `postgres` has on this image) so PostgREST's roles see what it creates, still subject to RLS
-      const pool = ident(`pool_${ref}`);
-      await this.deps.db.asAdmin(database, async (c) => {
-        await c.query(`GRANT CREATE ON SCHEMA public TO ${pool}`);
-        for (const [obj, privs] of [['TABLES', 'ALL'], ['SEQUENCES', 'ALL'], ['FUNCTIONS', 'ALL']] as const) {
-          await c.query(`ALTER DEFAULT PRIVILEGES FOR ROLE ${pool} IN SCHEMA public GRANT ${privs} ON ${obj} TO anon, authenticated, service_role`);
+    // Roles that create objects in public get CREATE there (the stock image gives `postgres` only USAGE on public, measured) and the stock
+    // default privileges, so PostgREST's roles see what they create, still subject to RLS:
+    //   pool_<ref>: the owner's migrations through the pooler; dash_<ref>: Studio's table editor and SQL editor (also `postgres`, as the
+    //   stock defaults for objects created by postgres/supabase_admin do, so members of postgres can use what the dashboard made)
+    const creators = [
+      { role: `dash_${ref}`, readers: 'postgres, anon, authenticated, service_role' },
+      ...(row.pooler !== 'off' ? [{ role: `pool_${ref}`, readers: 'anon, authenticated, service_role' }] : []),
+    ];
+    await this.deps.db.asAdmin(database, async (c) => {
+      for (const { role, readers } of creators) {
+        await c.query(`GRANT CREATE ON SCHEMA public TO ${ident(role)}`);
+        for (const obj of ['TABLES', 'SEQUENCES', 'FUNCTIONS']) {
+          await c.query(`ALTER DEFAULT PRIVILEGES FOR ROLE ${ident(role)} IN SCHEMA public GRANT ALL ON ${obj} TO ${readers}`);
         }
-      });
-    }
+      }
+    });
   }
 
   async ensureContainers(row: ProjectRow, secrets: ProjectSecrets): Promise<void> {
-    // the router is read once at container start, so a newer router on disk means the running container is replaced
-    const routerChanged = row.functions !== 'off' && (await this.deps.functionsStore.init(row.ref));
-    for (const spec of containersFor(this.deps.cfg, row.ref, secrets, row.functions !== 'off')) {
+    // the router is read once at container start: its sha256 is in the functions container's spec stamp, so a container started
+    // with another router (even if the file was already rewritten before a crash) differs from the stamp and is replaced
+    let routerHash: string | undefined;
+    if (row.functions !== 'off') {
+      await this.deps.functionsStore.init(row.ref);
+      routerHash = await this.deps.functionsStore.routerHash();
+    }
+    for (const spec of containersFor(this.deps.cfg, row.ref, secrets, row.functions !== 'off', routerHash)) {
       await this.deps.docker.ensureImage(spec.image);
-      // a container made from an older spec (new env, image or limits after an upgrade) is replaced; its data lives in the database
+      // a container made from an older spec (new env, image, limits or router after an upgrade) is replaced; its data lives in the database
       const stamp = specStamp(spec);
       const have = await this.deps.docker.labelOf(spec.name, SPEC_LABEL);
       if (have !== undefined && have !== stamp) {
         log(`${spec.name}: spec changed, recreating`);
-        await this.deps.docker.remove(spec.name);
-      } else if (routerChanged && spec.name === functionsName(row.ref) && (await this.deps.docker.exists(spec.name))) {
-        log(`${spec.name}: router changed, recreating`);
         await this.deps.docker.remove(spec.name);
       }
       const labelled = { ...spec, labels: { ...spec.labels, [SPEC_LABEL]: stamp } };

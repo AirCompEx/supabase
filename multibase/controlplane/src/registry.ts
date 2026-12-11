@@ -62,11 +62,11 @@ export class Registry {
     await this.db.registry.query('UPDATE projects SET pooler = $2, updated_at = now() WHERE ref = $1', [ref, pooler]);
   }
 
-  // Rows sealed by an older release lack secrets added later (the pooler role's password): add them and re-seal.
+  // Rows sealed by an older release lack secrets added later (the pooler and Studio roles' passwords): add them and re-seal.
   async backfillSecrets(row: ProjectRow): Promise<ProjectSecrets> {
     const s = this.secretsOf(row);
-    if (s.passwords.pool) return s;
-    const filled: ProjectSecrets = { ...s, passwords: { ...s.passwords, pool: randomHex(24) } };
+    if (s.passwords.pool && s.passwords.dash) return s;
+    const filled: ProjectSecrets = { ...s, passwords: { ...s.passwords, pool: s.passwords.pool || randomHex(24), dash: s.passwords.dash || randomHex(24) } };
     await this.db.registry.query('UPDATE projects SET secrets = $2 WHERE ref = $1', [row.ref, encryptSecrets(this.keys, this.activeKeyId, filled)]);
     return filled;
   }

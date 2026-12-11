@@ -12,6 +12,8 @@ export interface ContainerSpec {
   extraHosts?: string[];
   // a sub-directory of a named volume, mounted read-only
   volumeMounts?: { volume: string; subpath: string; target: string }[];
+  // content the container loads from outside its definition (the functions router); part of the spec stamp, not of the container
+  stampExtra?: string;
 }
 
 export interface ContainerSummary {

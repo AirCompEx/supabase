@@ -1,28 +1,16 @@
 #!/usr/bin/env node
 // Generates .env with random secrets. Never overwrites an existing .env.
-import { randomBytes, randomInt } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { addedKeys as added, alnum, hex } from './env-keys.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const envPath = join(root, '.env');
 
-const hex = (n) => randomBytes(n).toString('hex');
-const alnum = (n) => {
-  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
-  return Array.from({ length: n }, () => chars[randomInt(chars.length)]).join('');
-};
-
-// Secrets added after the first release: appended to an existing .env when missing (values already there are never touched).
-const added = () => [
-  // Supavisor (shared pooler); VAULT_ENC_KEY must be exactly 32 characters
-  ['SUPAVISOR_SECRET_KEY_BASE', hex(32)],
-  ['SUPAVISOR_VAULT_ENC_KEY', alnum(32)],
-  ['SUPAVISOR_API_JWT_SECRET', hex(32)],
-  ['SUPAVISOR_METRICS_JWT_SECRET', hex(32)],
-];
+// Secrets added after the first release (scripts/env-keys.mjs): appended to an existing .env when missing (values already there are never touched).
 
 if (existsSync(envPath)) {
   const have = new Set(readFileSync(envPath, 'utf8').split('\n').map((l) => l.slice(0, l.indexOf('='))));

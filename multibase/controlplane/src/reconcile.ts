@@ -97,7 +97,7 @@ export async function reconcile(p: Provisioner): Promise<void> {
             }
             break;
           case 'PAUSED':
-            if (current.pooler !== 'off') await p.ensureDatabase(current, secrets); // the pool_ role and pgbouncer CONNECT exist even while paused
+            await p.ensureDatabase(current, secrets); // the dash_ and pool_ roles and pgbouncer CONNECT exist even while paused (Studio's SQL tools keep working)
             await p.stopRuntime(current);
             break;
         }

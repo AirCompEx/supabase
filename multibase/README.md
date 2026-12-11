@@ -5,24 +5,29 @@ Design: `docs/superpowers/specs/2026-12-11-multibase-design.md`. Measurements: `
 
 ## Quick start (Windows 11, Docker Desktop, Git Bash or PowerShell)
 
-1. `node scripts/init-env.mjs` writes `.env` (gitignored) and prints the dashboard login **once**. On an existing `.env` it only appends keys added by newer releases (Supavisor secrets), never touching existing values. Add `--realtime` on a first run to also run the shared Realtime service; it then also holds a random `REALTIME_DB_ENC_KEY` (16 characters, Realtime's AES-128 key for the tenant database passwords it stores). Realtime refuses to start without it, there is no default.
+1. `node scripts/init-env.mjs` writes `.env` (gitignored) and prints the dashboard login **once**. On an existing `.env` it only appends keys added by newer releases (Supavisor secrets, `PG_META_CRYPTO_KEY`), never touching existing values (`node scripts/upgrade-env.mjs` does the same without the rest of the script). Add `--realtime` on a first run to also run the shared Realtime service; it then also holds a random `REALTIME_DB_ENC_KEY` (16 characters, Realtime's AES-128 key for the tenant database passwords it stores). Realtime refuses to start without it, there is no default.
 2. Back up `MULTIBASE_MASTER_KEY` from `.env`: without it every project's stored secrets are unreadable.
-3. `docker compose up -d --build` starts `db`, `caddy`, `controlplane`, `storage`, `imgproxy`, `supavisor` (and `realtime`). First start builds the template database; allow a minute.
-4. Open `http://studio.localhost` and log in with the printed username and password. Lost the dashboard password? Run `node scripts/set-dashboard-password.mjs` (new random password shown once; `DASHBOARD_PASSWORD=<yours>` sets your own; `--dry-run` changes nothing).
+3. `docker compose up -d --build` starts `db`, `caddy`, `controlplane`, `storage`, `imgproxy`, `supavisor`, `meta`, `studio` (and `realtime`). First start builds the template database and the Studio image (about 3 minutes cold); allow a minute after that.
+4. Open `http://studio.localhost` and log in with the printed username and password: this is **Supabase Studio**, patched for many projects (`studio/README.md`): project list, New project (Realtime / Storage / Edge Functions toggles), and per project the home page with API URL and service health, Table and SQL editors, Auth users, Storage, Database and Realtime pages. The thin dashboard that predates it is still at `http://studio.localhost/ui/`. Lost the dashboard password? Run `node scripts/set-dashboard-password.mjs` (new random password shown once; `DASHBOARD_PASSWORD=<yours>` sets your own; `--dry-run` changes nothing).
 5. Each project is served at `http://<ref>.localhost` (`/auth/v1`, `/rest/v1`, `/storage/v1`, `/realtime/v1`, `/functions/v1`); its keys and database connection string are at `GET /api/projects/<ref>/keys`.
 6. `node scripts/test-e2e.mjs` runs the end-to-end suite (about 4 minutes; creates and deletes its own projects). Set `DASHBOARD_PASSWORD` to also test the dashboard login path. `--recovery` adds the destructive restart test (compose down/up, then `docker restart` of every multibase container).
 7. `node scripts/load-check.mjs` runs the basic load check (2 temporary projects). Stop with `docker compose down` (data is kept in volumes); `docker compose down -v` deletes everything.
 
 ## Upgrading an existing install
 
+- **To the Studio release** (adds `meta` + `studio`, the `dash_<ref>` role, `PG_META_CRYPTO_KEY`): `node scripts/upgrade-env.mjs && docker compose up -d --build`. The script appends only the keys `.env` lacks (today `PG_META_CRYPTO_KEY`, and the `SUPAVISOR_*` keys on an older install), never changes an existing value, prints key names only, is safe to run twice, and `--dry-run` changes nothing. On start the control plane gives every existing project (also paused ones) a `dash_<ref>` role with its own random password (kept in the encrypted `secrets`), and recreates `functions-<ref>` containers whose router differs from the shipped one. Existing projects' data is untouched; Studio's first build takes about 3 minutes.
+
 - Made before `REALTIME_DB_ENC_KEY`: run `node scripts/rotate-realtime-key.mjs` once (it appends a random key to `.env` only if none is there, rebuilds the control plane, recreates Realtime, and has the control plane re-register every `realtime=shared` project's tenant). Safe to run twice; `--dry-run` changes nothing; it prints no secret. Do not change the key by hand afterwards without running the script again.
 - Made before the pooler / functions release: `node scripts/init-env.mjs` (adds the four `SUPAVISOR_*` keys), then `docker compose up -d --build`. On start the control plane gives every existing ACTIVE/PAUSED project `pooler=shared` (its `pool_<ref>` role and tenant), turns image transformation on for existing Storage tenants, and recreates `auth-`/`rest-` containers whose definition changed (label `multibase.spec`; one short restart per project, data is untouched).
 
-## API (behind Caddy basic auth at `studio.localhost/api/*`; bearer token injected by Caddy)
+## API (behind Caddy basic auth at `studio.localhost/api/projects*` and `/api/realtime/*`; bearer token injected by Caddy)
+
+State-changing requests on `studio.localhost` (any path) must come from that origin: a browser request with `Sec-Fetch-Site: cross-site|same-site`, or a foreign `Origin` when that header is missing, gets 403 before the login. curl and scripts send neither header and are unaffected.
 
 - `POST /api/projects` `{name, realtime, storage, functions}` returns 202 and runs the create sequence in the background; poll `GET /api/projects/:ref` until `ACTIVE`. `functions: true` gives the project an Edge Functions container.
 - `GET /api/projects`, `DELETE /api/projects/:ref`, `POST /api/projects/:ref/pause|resume`, `GET /api/projects/:ref/health`, `DELETE /api/projects/:ref/users/:userId` (per-user erasure), `POST /api/realtime/reregister` (used by `rotate-realtime-key.mjs`).
-- `GET /api/projects/:ref/keys` returns `anon_key`, `service_role_key` and `db_connection_string` (pooler login, below).
+- `GET /api/projects/:ref/keys` returns `anon_key`, `service_role_key`, `jwt_secret` and `db_connection_string` (pooler login, below).
+- `GET /api/projects/:ref/connection` returns `{connection_string}` for Studio's `dash_<ref>` role (`postgresql://dash_<ref>:<pw>@db:5432/app_<ref>`, reachable on the control network only); 404 unknown project, 409 unless ACTIVE. Studio asks for it on every database call and never stores it.
 - Edge Functions (project must have `functions: true`): `PUT /api/projects/:ref/functions/:name` (body = the TypeScript source, content-type `text/plain`), `GET /api/projects/:ref/functions`, `DELETE /api/projects/:ref/functions/:name`.
 - Health (`/health`) lists `database, auth, rest, realtime, storage, functions, pooler`; `pooler` is a real query through Supavisor as the project's own role. Service flags are the registry values (`off` / `shared` / `dedicated`); errors are `{error: "<message>", code}`.
 
@@ -69,11 +74,14 @@ Design: `docs/superpowers/specs/2026-12-11-multibase-design.md`. Measurements: `
 | `controlplane/` | TypeScript (Node 22, Fastify, `pg`), unit tests with vitest: `cd controlplane && npm ci && npm test` |
 | `functions/main/` | the Edge Functions router copied into every functions project |
 | `db/` | SQL the control plane runs at start: template recipe, role hardening, registry table |
-| `scripts/` | `init-env.mjs`, `set-dashboard-password.mjs`, `rotate-realtime-key.mjs`, `test-e2e.mjs`, `load-check.mjs` |
-| `ui/` | static dashboard, served by the control plane behind Caddy |
+| `scripts/` | `init-env.mjs`, `upgrade-env.mjs`, `set-dashboard-password.mjs`, `rotate-realtime-key.mjs`, `test-e2e.mjs`, `load-check.mjs` |
+| `studio/` | the patched Supabase Studio (pinned upstream commit + patches + overlay + Dockerfile), see `studio/README.md` |
+| `ui/` | the earlier thin dashboard, served by the control plane at `studio.localhost/ui/` |
 
 ## Measured vs not
 
 Measured on the owner's PC (2026-12-11/12), by `scripts/test-e2e.mjs` (24 checks) and 39 unit tests: identity and data isolation between two projects, the role invariant (no SET/USAGE path to a superuser or another project's roles; only expected LOGIN roles), no superuser password in any project container, `multibase-apps` cannot reach the control plane, Storage admin or Caddy admin, Storage tenant isolation, SQL through the pooler for two projects and A's pooler credentials refused on B, Edge Functions deploy/call/redeploy/delete with wrong-project and missing keys refused, image resize per tenant and no cross-tenant read, CORS preflight and actual requests on every service, Realtime broadcast and Postgres Changes per tenant (when enabled), pause 503 / resume (pooler tenant and functions container included), delete leaves nothing, per-user erasure, a control-plane kill in the middle of create ends clean, compose down/up and restart of every container recover unattended, and the load check (`docs/measurements.md`).
 
-Not measured or not built: 10 and 20 project scale (P4, skipped by the owner), a real Windows reboot, the Studio patch series (P3), the `dash_<ref>` role, backups, `npm:`/`jsr:` imports inside functions, behaviour with many more than 2 busy projects at once.
+Studio (P3): the `dash_<ref>` role invariant, the `/connection` route, the check-and-set lifecycle calls, the Caddy CSRF rule and the Studio-vs-control-plane project list are in `scripts/test-e2e.mjs`; the Studio pages themselves were driven in a browser (list, create, home and health, Table and SQL editors, Auth users, Storage, Database, Realtime inspector, pause/resume, delete), see `studio/README.md` for what is not wired (Edge Functions page, logs, backups).
+
+Not measured or not built: 10 and 20 project scale (P4, skipped by the owner), a real Windows reboot, backups, a read-only `dash_ro_<ref>` role, `npm:`/`jsr:` imports inside functions, behaviour with many more than 2 busy projects at once.

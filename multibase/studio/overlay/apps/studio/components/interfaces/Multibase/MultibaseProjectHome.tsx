@@ -207,8 +207,9 @@ export const MultibaseProjectHome = () => {
 
       {project.status === 'PAUSED' && (
         <p className="mt-6 rounded-md border bg-surface-100 p-4 text-sm text-foreground-light">
-          This project is paused: its API (REST, Auth, Storage) answers 503. The database and all
-          data are kept, so the database tools still work. Resume it to bring the API back.
+          This project is paused: its API (REST, Auth, Storage) answers 503 and the dashboard tools
+          are off, because the control plane only hands out the database login of an active
+          project. The database and all data are kept. Resume it to use the project again.
         </p>
       )}
       {project.status === 'FAILED' && (
@@ -222,8 +223,7 @@ export const MultibaseProjectHome = () => {
           <h2 className="mb-3 text-sm text-foreground-light">Tools</h2>
           <ul className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
             {TOOLS.map((tool) => {
-              const available =
-                project.status === 'ACTIVE' || (tool.db && project.status === 'PAUSED')
+              const available = project.status === 'ACTIVE'
               return (
                 <li key={tool.path}>
                   <DynamicLink

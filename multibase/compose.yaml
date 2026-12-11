@@ -7,6 +7,10 @@ networks:
   multibase-apps:
     name: multibase-apps
 
+configs:
+  caddyfile:
+    file: ./caddy/Caddyfile
+
 volumes:
   db-data:
   db-config:
@@ -14,6 +18,7 @@ volumes:
   caddy-data:
   caddy-admin:
   functions-data:
+  studio-snippets:
 
 x-logging: &logging
   driver: json-file
@@ -64,9 +69,13 @@ services:
       - "127.0.0.1:80:80"
       - "[::1]:80:80"
     volumes:
-      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy-data:/data
       - caddy-admin:/run/caddy-admin
+    # a `configs` entry, not a bind mount: compose recreates the container when the Caddyfile's content changes, so
+    # `docker compose up -d` always serves the Caddyfile on disk (a bind-mounted edit is not seen until Caddy restarts)
+    configs:
+      - source: caddyfile
+        target: /etc/caddy/Caddyfile
     networks:
       - multibase-control
       - multibase-apps
@@ -200,6 +209,58 @@ services:
       timeout: 5s
       retries: 10
       start_period: 30s
+    networks:
+      - multibase-control
+    logging: *logging
+
+  # One shared pg-meta for every project. Studio sends each request's connection string (a project's dash_<ref> login), encrypted with
+  # CRYPTO_KEY; meta decrypts it per request and holds no credential of its own. Not published, not on multibase-apps.
+  meta:
+    image: public.ecr.aws/supabase/postgres-meta:v0.100.0
+    restart: unless-stopped
+    environment:
+      PG_META_PORT: "8080"
+      # pg-meta names it CRYPTO_KEY, Studio names the same value PG_META_CRYPTO_KEY
+      CRYPTO_KEY: ${PG_META_CRYPTO_KEY:?run node scripts/upgrade-env.mjs first}
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    networks:
+      - multibase-control
+    logging: *logging
+
+  # The real Supabase Studio, patched for many projects (studio/README.md), behind Caddy at http://studio.localhost. Not published:
+  # it has no login of its own, Caddy's basic auth is the only door.
+  studio:
+    build:
+      context: ./studio
+    image: multibase-studio:local
+    restart: unless-stopped
+    depends_on:
+      controlplane:
+        condition: service_healthy
+      meta:
+        condition: service_healthy
+    environment:
+      CONTROLPLANE_URL: http://controlplane:8080
+      CONTROLPLANE_TOKEN: ${CONTROLPLANE_TOKEN:?}
+      PG_META_CRYPTO_KEY: ${PG_META_CRYPTO_KEY:?run node scripts/upgrade-env.mjs first}
+      STUDIO_PG_META_URL: http://meta:8080
+      # Studio reaches a project's Auth/Storage/REST through Caddy, selected by Host header
+      MULTIBASE_GATEWAY_URL: http://caddy
+      MULTIBASE_DOMAIN: ${MULTIBASE_DOMAIN:-localhost}
+      SUPABASE_PUBLIC_URL: http://studio.${MULTIBASE_DOMAIN:-localhost}
+      SNIPPETS_MANAGEMENT_FOLDER: /snippets
+    volumes:
+      - studio-snippets:/snippets
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:3000/api/platform/profile').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
     networks:
       - multibase-control
     logging: *logging

@@ -1,0 +1,9 @@
+# LF in the checkout on every platform: these files are copied into Linux containers and run or applied there
+# (a CRLF patch fails `git apply` in the Studio image build; a CRLF shell script or Dockerfile breaks too).
+*.patch text eol=lf
+*.sh text eol=lf
+Dockerfile text eol=lf
+*.yaml text eol=lf
+*.mjs text eol=lf
+*.ts text eol=lf
+*.sql text eol=lf

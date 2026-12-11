@@ -4,11 +4,40 @@
 }
 
 http://studio.{$MULTIBASE_DOMAIN} {
-	basic_auth {
-		{$DASHBOARD_USERNAME} {$DASHBOARD_PASSWORD_HASH}
-	}
-	reverse_proxy controlplane:8080 {
-		header_up Authorization "Bearer {$CONTROLPLANE_TOKEN}"
+	# `route` keeps this order literally: CSRF rule first, then the login, then the routes (Caddy would otherwise run basic_auth before respond/handle anyway)
+	route {
+		# CSRF: Studio has no login or CSRF check of its own (upstream runs SQL on any POST), and a browser attaches the dashboard's Basic
+		# credentials to cross-site requests by itself. So every state-changing request on this host must come from this very origin:
+		# Sec-Fetch-Site cross-site or same-site is refused; without it (old browsers) a foreign or opaque Origin is refused. Requests with
+		# neither header (curl, scripts/test-e2e.mjs, the control-plane clients) cannot be a browser CSRF and pass on to the login.
+		@csrf {
+			not method GET HEAD OPTIONS
+			expression `{http.request.header.Sec-Fetch-Site} in ['cross-site', 'same-site'] || ({http.request.header.Sec-Fetch-Site} == '' && {http.request.header.Origin} != '' && {http.request.header.Origin} != 'http://' + {http.request.hostport} && {http.request.header.Origin} != 'https://' + {http.request.hostport})`
+		}
+		respond @csrf "cross-site request refused" 403
+
+		basic_auth {
+			{$DASHBOARD_USERNAME} {$DASHBOARD_PASSWORD_HASH}
+		}
+
+		# the thin dashboard that predates Studio, still served by the control plane (its /api calls go to the route below)
+		redir /ui /ui/ 308
+		handle_path /ui/* {
+			reverse_proxy controlplane:8080
+		}
+
+		# the control-plane API stays at /api/projects* and /api/realtime/* (scripts/test-e2e.mjs, ui/); the bearer token is injected here
+		@controlplane path /api/projects /api/projects/* /api/realtime/*
+		handle @controlplane {
+			reverse_proxy controlplane:8080 {
+				header_up Authorization "Bearer {$CONTROLPLANE_TOKEN}"
+			}
+		}
+
+		# everything else is Studio (its own routes are /api/platform/*, /api/multibase/*, /api/ai/*, none starting with /api/projects)
+		handle {
+			reverse_proxy studio:3000
+		}
 	}
 }
 
