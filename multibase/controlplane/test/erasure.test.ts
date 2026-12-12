@@ -67,7 +67,11 @@ function fakeWorld(opts: { stubborn?: boolean; remain?: string[] } = {}) {
   return { objects, queries, logins, db, storage, deleted };
 }
 
-const storageFiles = { removeStaleSidecars: vi.fn(async (r: string) => (events.push(`sidecars ${r}`), 0)) } as never;
+const storageFiles = {
+  removeStaleSidecars: vi.fn(async (r: string) => (events.push(`sidecars ${r}`), 0)),
+  removeMultipartUploads: async () => undefined,
+  removeExpiredUploads: async () => ({ removed: 0, pending: 0 }),
+} as never;
 
 beforeEach(() => {
   events.length = 0;

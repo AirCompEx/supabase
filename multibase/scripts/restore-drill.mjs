@@ -5,14 +5,16 @@
 //
 //   node scripts/restore-drill.mjs <backup directory>
 //
-// Checks: every registry row decrypts with the backed-up master key, its database is there and its auth role logs in, every
-// Storage object is served with its content type and size, and function sources are present. Everything it created is removed.
+// Checks: every restored function and object file matches the hashes recorded at backup time, every registry row decrypts with the
+// backed-up master key, its database is there and its auth role logs in, and every Storage object is served with its content type,
+// size and recorded content. Everything it created is removed.
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { installId } from './install-containers.mjs';
-import { docker, must, VOLUMES } from './volumes.mjs';
+import { docker, INVENTORIED, inventory, inventoryDiff, MANIFEST, must, VOLUMES } from './volumes.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 if (!process.argv[2]) {
@@ -20,6 +22,11 @@ if (!process.argv[2]) {
   process.exit(2);
 }
 const dir = resolve(process.argv[2]);
+const recorded = JSON.parse(readFileSync(join(dir, MANIFEST), 'utf8')).inventory;
+if (!INVENTORIED.every((v) => recorded?.[v])) {
+  console.error(`${MANIFEST} records no file inventory (a backup made by an older backup.mjs): its contents cannot be verified`);
+  process.exit(1);
+}
 const install = installId(root);
 const image = `${install}-controlplane`;
 const id = `mbdrill-${randomBytes(4).toString('hex')}`;
@@ -40,6 +47,8 @@ function run(name, serviceEnv, args) {
 // Runs inside the control plane image on the drill network: the control plane's own code reads the restored registry.
 const VERIFY = `
 const { existsSync, readdirSync } = await import('node:fs');
+const { createHash } = await import('node:crypto');
+const RECORDED = ${JSON.stringify(recorded['storage-data'])};
 const load = (m) => import('/app/controlplane/dist/' + m + '.js');
 const [{ loadConfig }, { createDb }, { Registry }] = await Promise.all(['config', 'db', 'registry'].map(load));
 const cfg = loadConfig();
@@ -58,12 +67,16 @@ for (const row of await registry.list()) {
     p.functions = existsSync('/functions-data/' + row.ref) ? readdirSync('/functions-data/' + row.ref).sort().join(',') : '';
     if (row.storage === 'off') continue;
     const objects = await db.asAdmin('app_' + row.ref, async (c) =>
-      (await c.query("select bucket_id, name, metadata->>'mimetype' as type, metadata->>'size' as size from storage.objects order by 1, 2")).rows);
+      (await c.query("select bucket_id, name, version, metadata->>'mimetype' as type, metadata->>'size' as size from storage.objects order by 1, 2")).rows);
     p.objects = objects.length;
     for (const o of objects) {
       const path = encodeURIComponent(o.bucket_id) + '/' + o.name.split('/').map(encodeURIComponent).join('/');
       const res = await fetch('http://storage:5000/object/authenticated/' + path, { headers: { authorization: 'Bearer ' + secrets.service_role_key, 'x-forwarded-host': row.ref + '.' + cfg.domain } });
-      const bytes = (await res.arrayBuffer()).byteLength;
+      const body = Buffer.from(await res.arrayBuffer());
+      const bytes = body.byteLength;
+      // the file backend's layout on the volume: local (GLOBAL_S3_BUCKET)/<ref>/<bucket>/<name>/<version>
+      const kept = RECORDED[['local', row.ref, o.bucket_id, o.name, o.version].join('/')];
+      if (createHash('sha256').update(body).digest('hex') !== kept) problems.push(row.ref + ' ' + o.bucket_id + '/' + o.name + ': served content differs from the file recorded at backup time');
       const type = res.headers.get('content-type') ?? '';
       if (res.status !== 200 || String(bytes) !== o.size || !type.startsWith(o.type)) problems.push(row.ref + ' ' + o.bucket_id + ' object: status ' + res.status + ', ' + bytes + '/' + o.size + ' bytes, type ' + type + ' (want ' + o.type + ')');
     }
@@ -79,6 +92,10 @@ const made = [];
 try {
   const restore = spawnSync(process.execPath, [join(root, 'scripts', 'restore.mjs'), dir, '--project', id, '--image', image], { stdio: 'inherit' });
   if (restore.status !== 0) throw new Error('restore failed');
+  // before any service touches the copies
+  const differences = INVENTORIED.flatMap((v) => inventoryDiff(recorded[v], inventory(image, `${id}_${v}`)).map((l) => `${v}: ${l}`));
+  if (differences.length > 0) throw new Error(`restored files differ from the backup's inventory:\n  ${differences.slice(0, 20).join('\n  ')}`);
+  console.log(`files match the inventory: ${INVENTORIED.map((v) => `${v} ${Object.keys(recorded[v]).length}`).join(', ')}`);
   must(['network', 'create', '--internal', net]);
 
   const dbService = cfg.services.db;

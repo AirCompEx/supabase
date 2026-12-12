@@ -5,6 +5,7 @@ import { newProjectSecrets, randomHex, randomRef, type ProjectSecrets } from './
 import type { Db } from './db.js';
 import type { Docker } from './docker.js';
 import { authName, containersFor, functionsName, INSTALL_LABEL, projectHost, restName, SPEC_LABEL, specStamp } from './containers.js';
+import { removeMultipartRecords } from './erasure.js';
 import type { HealthChecker } from './health.js';
 import { sleep } from './http.js';
 import type { ProjectRow, Registry, Status } from './registry.js';
@@ -462,10 +463,11 @@ export class Provisioner {
   }
 
   // whether a shared service's own metadata holds a tenant (the table is missing until that service first ran)
-  private async tenantRecorded(database: string, table: '_realtime.tenants' | '_supavisor.tenants', ref: string): Promise<boolean> {
+  private async tenantRecorded(database: string, table: '_realtime.tenants' | '_supavisor.tenants' | 'public.tenants', ref: string): Promise<boolean> {
     return this.deps.db.asAdmin(database, async (c) => {
       if (!(await c.query<{ ok: boolean }>('SELECT to_regclass($1) IS NOT NULL AS ok', [table])).rows[0]?.ok) return false;
-      return ((await c.query(`SELECT 1 FROM ${table} WHERE external_id = $1`, [ref])).rowCount ?? 0) > 0;
+      const key = table === 'public.tenants' ? 'id' : 'external_id'; // Storage names it id
+      return ((await c.query(`SELECT 1 FROM ${table} WHERE ${key} = $1`, [ref])).rowCount ?? 0) > 0;
     });
   }
 
@@ -561,6 +563,7 @@ export class Provisioner {
     await this.deps.functionsStore.removeProject(row.ref);
     const keepData = (what: string): void =>
       console.error(`[provision] [LOUD] ${row.ref}: could not purge Storage objects (${what}); keeping the Storage tenant and database, a delete of the project (or the next control-plane start) retries the purge`);
+    let tenantLeft: Error | undefined;
     if (row.storage !== 'off') {
       const up = await this.deps.storage.available();
       if (opts.purgeObjects) {
@@ -568,7 +571,11 @@ export class Provisioner {
           if (!up) throw new Error('storage service unavailable; cannot purge objects, will retry');
           // hasTenant throws on an indeterminate answer (a 5xx, a proxy page): the teardown stops here, the project stays DELETING and the
           // delete is retried, instead of treating "could not ask" as "no tenant" and dropping the database under the object files
-          if (secrets && (await this.deps.storage.hasTenant(row.ref))) await this.deps.storage.purgeObjects(row.ref, secrets.service_role_key);
+          if (secrets && (await this.deps.storage.hasTenant(row.ref))) {
+            // Storage refuses to delete a bucket a pending multipart upload refers to; the files go with the project's directory below
+            await removeMultipartRecords(this.deps.db, row.ref, secrets);
+            await this.deps.storage.purgeObjects(row.ref, secrets.service_role_key);
+          }
         } catch (e) {
           // Objects are reached through the project database, and the tenant is deleted before the database is dropped: with no database
           // (a failed create that was already cleaned up) there is nothing to keep, so the rest of the teardown runs
@@ -579,6 +586,8 @@ export class Provisioner {
         }
       }
       if (up) await this.deps.storage.deleteTenant(row.ref);
+      // no API and nothing left to purge, but the tenant (with the project's keys) must still go: the row is what comes back for it
+      else if (await this.tenantRecorded('multibase_storage', 'public.tenants', row.ref)) tenantLeft = new Error(`storage is unavailable and still holds the tenant of ${row.ref}; will retry`);
       // only reached when nothing is left to purge through the API: what it never removes (upload sidecars and parts) goes too
       await this.deps.storageFiles.removeProject(row.ref);
     }
@@ -586,6 +595,8 @@ export class Provisioner {
     if (row.realtime !== 'off') await this.removeRealtimeTenant(row.ref);
     if (row.pooler !== 'off') await this.removePoolerTenant(row.ref);
     await this.dropDatabaseAndRoles(row.ref);
+    // thrown last, so everything else is already gone and only the tenant keeps the delete pending
+    if (tenantLeft) throw tenantLeft;
   }
 
   private async databaseExists(ref: string): Promise<boolean> {

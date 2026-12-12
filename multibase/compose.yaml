@@ -99,6 +99,7 @@ services:
       MULTIBASE_MASTER_KEY: ${MULTIBASE_MASTER_KEY:?}
       CONTROLPLANE_TOKEN: ${CONTROLPLANE_TOKEN}
       STORAGE_ADMIN_KEY: ${STORAGE_ADMIN_KEY:?}
+      TUS_URL_EXPIRY_MS: ${TUS_URL_EXPIRY_MS:-3600000}
       MULTIBASE_DOMAIN: ${MULTIBASE_DOMAIN:-localhost}
       MULTIBASE_RECONCILE_PRUNE: ${MULTIBASE_RECONCILE_PRUNE:-0}
       MULTIBASE_STUCK_MINUTES: ${MULTIBASE_STUCK_MINUTES:-2}
@@ -172,6 +173,8 @@ services:
       REQUEST_X_FORWARDED_HOST_REGEXP: '^([a-z]{10})\.${MULTIBASE_DOMAIN:-localhost}$$'
       DATABASE_SEARCH_PATH: storage
       UPLOAD_FILE_SIZE_LIMIT: "52428800"
+      # how long a resumable upload can be resumed (the service's default); the control plane removes older unfinished ones
+      TUS_URL_EXPIRY_MS: ${TUS_URL_EXPIRY_MS:-3600000}
       REGION: local
       GLOBAL_S3_BUCKET: local
       ENABLE_IMAGE_TRANSFORMATION: "true"

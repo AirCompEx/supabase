@@ -15,7 +15,7 @@ vi.mock('../src/health.js', () => ({ HealthChecker: class {} }));
 vi.mock('../src/pooler.js', () => ({ PoolerAdmin: class {} }));
 vi.mock('../src/realtime.js', () => ({ RealtimeAdmin: class {} }));
 vi.mock('../src/storage.js', () => ({ StorageAdmin: class {} }));
-vi.mock('../src/storage-files.js', () => ({ StorageFiles: class {} }));
+vi.mock('../src/storage-files.js', () => ({ StorageFiles: class {}, SWEEP_INTERVAL_MS: 1 }));
 vi.mock('../src/registry.js', () => ({
   Registry: class {
     assertKeysKnown = async () => undefined;

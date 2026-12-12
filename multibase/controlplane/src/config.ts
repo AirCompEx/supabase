@@ -32,6 +32,8 @@ export interface Config {
   functionsDir: string;
   // the Storage volume as this process sees it
   storageDir: string;
+  // the storage service's TUS_URL_EXPIRY_MS (compose.yaml passes both the same value): older unfinished uploads are removed
+  tusUrlExpiryMs: number;
   // the Caddy container, which functions containers resolve their own project host to
   gatewayContainer: string;
 }
@@ -86,6 +88,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     functionsVolume: env['FUNCTIONS_VOLUME'] ?? 'multibase_functions-data',
     functionsDir: env['FUNCTIONS_DIR'] ?? '/functions-data',
     storageDir: env['STORAGE_DIR'] ?? '/storage-data',
+    tusUrlExpiryMs: positiveNumber(env, 'TUS_URL_EXPIRY_MS', 3_600_000),
     gatewayContainer: env['GATEWAY_CONTAINER'] ?? 'multibase-caddy-1',
   };
 }

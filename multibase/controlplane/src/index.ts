@@ -14,7 +14,7 @@ import { RealtimeAdmin } from './realtime.js';
 import { Registry } from './registry.js';
 import { buildServer } from './server.js';
 import { StorageAdmin } from './storage.js';
-import { StorageFiles } from './storage-files.js';
+import { StorageFiles, SWEEP_INTERVAL_MS } from './storage-files.js';
 
 async function main(): Promise<void> {
   const cfg = loadConfig();
@@ -22,7 +22,7 @@ async function main(): Promise<void> {
   const docker = new Docker(cfg.dockerSocket);
   const caddy = new CaddyAdmin(cfg.caddySocket);
   const storage = new StorageAdmin(cfg.storageAdminKey, cfg.domain);
-  const storageFiles = new StorageFiles(cfg.storageDir);
+  const storageFiles = new StorageFiles(cfg.storageDir, cfg.tusUrlExpiryMs);
   const registry = new Registry(db, new Map([[cfg.masterKeyId, cfg.masterKey]]), cfg.masterKeyId);
   const realtime = new RealtimeAdmin(cfg.realtimeApiJwtSecret, cfg.domain);
   const pooler = new PoolerAdmin(cfg.supavisorApiJwtSecret);
@@ -87,16 +87,20 @@ async function main(): Promise<void> {
   const purgeAudit = (): void => void runAuditPurge(registry, db).catch((e: unknown) => console.error(`[audit] ${String(e)}`));
   purgeAudit();
   setInterval(purgeAudit, 24 * 3600 * 1000);
-  // same cadence: the sidecars of resumable uploads whose object was deleted since (by the project's users, not through this process)
-  const sweepSidecars = async (): Promise<void> => {
+  // hourly: what Storage itself never removes, the sidecars of resumable uploads whose object was deleted since (by the project's
+  // users, not through this process) and unfinished uploads past their expiry
+  const sweepUploads = async (): Promise<void> => {
     for (const row of await registry.list()) {
       if (row.storage === 'off') continue;
-      await storageFiles.removeStaleSidecars(row.ref).catch((e: unknown) => console.error(`[storage-sweep] ${row.ref}: ${String(e)}`));
+      await storageFiles
+        .removeStaleSidecars(row.ref)
+        .then(() => storageFiles.removeExpiredUploads(row.ref))
+        .catch((e: unknown) => console.error(`[storage-sweep] ${row.ref}: ${String(e)}`));
     }
   };
-  const sweep = (): void => void sweepSidecars().catch((e: unknown) => console.error(`[storage-sweep] ${String(e)}`));
+  const sweep = (): void => void sweepUploads().catch((e: unknown) => console.error(`[storage-sweep] ${String(e)}`));
   sweep();
-  setInterval(sweep, 24 * 3600 * 1000);
+  setInterval(sweep, SWEEP_INTERVAL_MS);
 }
 
 main().catch((err: unknown) => {

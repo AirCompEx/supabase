@@ -84,11 +84,12 @@ describe('Provisioner.removeOrphan', () => {
       cfg: { realtimeEnabled: true },
       caddy: { removeRoute: async () => void calls.push('caddy route') },
       docker: { remove: async (n: string) => void calls.push(`container ${n}`) },
-      functionsStore: { removeProject: async () => void calls.push('functions dir') },
-      storageFiles: { removeProject: async () => void calls.push('storage files') },
-      storage: { available: async () => true, deleteTenant: async () => void calls.push('storage tenant') },
-      realtime: { available: async () => true, deleteTenant: async () => void calls.push('realtime tenant') },
-      pooler: { available: async () => true, deleteTenant: async () => void calls.push('pooler tenant') },
+      // each records the ref it was given: removing another project's things must not pass
+      functionsStore: { removeProject: async (r: string) => void calls.push(`functions dir ${r}`) },
+      storageFiles: { removeProject: async (r: string) => void calls.push(`storage files ${r}`) },
+      storage: { available: async () => true, deleteTenant: async (r: string) => void calls.push(`storage tenant ${r}`) },
+      realtime: { available: async () => true, deleteTenant: async (r: string) => void calls.push(`realtime tenant ${r}`) },
+      pooler: { available: async () => true, deleteTenant: async (r: string) => void calls.push(`pooler tenant ${r}`) },
       db: { admin: { query: async (s: string) => (calls.push(`sql ${s.split(' ').slice(0, 3).join(' ')}`), { rows: [], rowCount: 0 }) } },
     };
     return { p: new Provisioner(deps as never), calls };
@@ -99,18 +100,15 @@ describe('Provisioner.removeOrphan', () => {
     await p.removeOrphan(ref, { purgeData: false });
     expect(calls).toContain('caddy route');
     expect(calls.filter((c) => c.startsWith('container '))).toHaveLength(3);
-    expect(calls).not.toContain('storage tenant');
-    expect(calls).not.toContain('storage files');
-    expect(calls).not.toContain('functions dir');
+    expect(calls.filter((c) => /^(storage tenant|storage files|functions dir)/.test(c))).toEqual([]);
+    expect(calls).toEqual(expect.arrayContaining([`realtime tenant ${ref}`, `pooler tenant ${ref}`]));
     expect(calls.some((c) => c.startsWith('sql'))).toBe(false); // no DROP DATABASE / DROP ROLE, no slot clean-up
   });
 
   it('purgeData true: everything goes, the database last', async () => {
     const { p, calls } = setup();
     await p.removeOrphan(ref, { purgeData: true });
-    expect(calls).toContain('storage tenant');
-    expect(calls).toContain('storage files');
-    expect(calls).toContain('functions dir');
+    expect(calls).toEqual(expect.arrayContaining([`storage tenant ${ref}`, `storage files ${ref}`, `functions dir ${ref}`]));
     expect(calls.some((c) => c.startsWith('sql DROP DATABASE'))).toBe(true);
   });
 });
@@ -172,12 +170,16 @@ describe('reconcile teardown of CREATING / FAILED / DELETING rows', () => {
       registry: {
         list: async () => [{ ...row }],
         get: async () => ({ ...row }),
-        backfillSecrets: async () => ({ service_role_key: 'k' }),
+        backfillSecrets: async () => ({ service_role_key: 'k', passwords: {} }),
         remove: async (r: string) => void removed.push(r),
         setStatusIf: async (_r: string, from: string, to: string) => (moves.push(`${from}->${to}`), true),
       },
       // these rows still have their project database (the case with nothing left is in teardown-storage.test.ts)
-      db: { admin: { query: async (s: string) => (calls.push(`sql ${s.slice(0, 20)}`), { rows: [], rowCount: s.startsWith('SELECT 1 FROM pg_database') ? 1 : 0 }) } },
+      db: {
+        admin: { query: async (s: string) => (calls.push(`sql ${s.slice(0, 20)}`), { rows: [], rowCount: s.startsWith('SELECT 1 FROM pg_database') ? 1 : 0 }) },
+        // the project database, as stor_<ref>: no multipart upload tables here
+        withClient: async (_u: string, _p: string, _d: string, fn: (c: { query: () => Promise<unknown> }) => Promise<unknown>) => fn({ query: async () => ({ rows: [{ ok: false }] }) }),
+      },
       docker: { listProjectContainers: async () => [], remove: async () => undefined },
       caddy: { routeIds: async () => [], removeRoute: async () => undefined },
       storage: {

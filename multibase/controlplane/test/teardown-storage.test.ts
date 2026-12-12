@@ -1,3 +1,6 @@
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 // The real StorageAdmin on a scripted Storage: what matters is what teardown does when the tenant lookup is indeterminate.
@@ -16,6 +19,8 @@ const { StorageAdmin } = await import('../src/storage.js');
 const { Provisioner } = await import('../src/provision.js');
 const { loadConfig } = await import('../src/config.js');
 const { newProjectSecrets } = await import('../src/crypto.js');
+const { recoverStuck } = await import('../src/reconcile.js');
+const { StorageFiles } = await import('../src/storage-files.js');
 
 const ref = 'abcdefghij';
 const cfg = loadConfig({ MULTIBASE_MASTER_KEY: Buffer.alloc(32).toString('base64'), DB_SUPERUSER_PASSWORD: 'x', PGBOUNCER_PASSWORD: 'x', MULTIBASE_CP_PASSWORD: 'x', CONTROLPLANE_TOKEN: 'tok', STORAGE_ADMIN_KEY: 'k', UI_DIR: '/nonexistent', REALTIME_ENABLED: '1', REALTIME_API_JWT_SECRET: 'r' });
@@ -25,17 +30,21 @@ const json = (status: number, body: unknown) => ({ status, body: JSON.stringify(
 function setup() {
   const sql: string[] = [];
   const removed: string[] = [];
-  const row = { ref, name: 'n', status: 'DELETING', realtime: 'off', storage: 'shared', functions: 'off', pooler: 'off', secrets: Buffer.alloc(0) };
+  const row = { ref, name: 'n', status: 'DELETING', realtime: 'off', storage: 'shared', functions: 'off', pooler: 'off', secrets: Buffer.alloc(0), updated_at: new Date(0) };
   const moves: string[] = [];
   const swept: string[] = [];
   const database = { exists: true };
   const files: string[] = [];
+  // the tenants Storage's own metadata database holds (what is left to remove when its API is down)
+  const recorded = new Set<string>();
   const deps = {
     cfg,
     registry: {
       get: async () => row,
       secretsOf: () => secrets,
       remove: async (r: string) => void removed.push(r),
+      list: async () => [{ ...row, updated_at: new Date(0) }],
+      setStatus: async (_r: string, to: string) => void (row.status = to),
       setStatusIf: async (_r: string, from: string, to: string) => {
         if (row.status !== from) return false;
         row.status = to;
@@ -46,11 +55,21 @@ function setup() {
     caddy: { removeRoute: async () => undefined },
     docker: { remove: async () => undefined },
     functionsStore: { removeProject: async () => undefined },
-    storageFiles: { removeProject: async () => void files.push(ref) },
+    storageFiles: { removeProject: async (r: string) => void files.push(r) },
     storage: new StorageAdmin('k', 'localhost'),
-    realtime: { available: async () => true, deleteTenant: async () => void swept.push('realtime') },
-    pooler: { enabled: true, available: async () => true, deleteTenant: async () => void swept.push('pooler') },
+    realtime: { available: async () => true, deleteTenant: async (r: string) => void swept.push(`realtime ${r}`) },
+    pooler: { enabled: true, available: async () => true, deleteTenant: async (r: string) => void swept.push(`pooler ${r}`) },
     db: {
+      asAdmin: async (database: string, fn: (c: { query: (s: string, a?: unknown[]) => Promise<unknown> }) => Promise<unknown>) =>
+        fn({
+          query: async (s, a) => {
+            if (database !== 'multibase_storage') throw new Error(`unexpected superuser session on ${database}`);
+            if (s.includes('to_regclass')) return { rows: [{ ok: true }], rowCount: 1 };
+            return { rows: [], rowCount: recorded.has(String(a?.[0])) ? 1 : 0 };
+          },
+        }),
+      // the project database, as stor_<ref>: no multipart upload tables in these cases
+      withClient: async (_u: string, _p: string, _d: string, fn: (c: { query: () => Promise<unknown> }) => Promise<unknown>) => fn({ query: async () => ({ rows: [{ ok: false }], rowCount: 1 }) }),
       admin: {
         query: async (s: string) => {
           // the existence probe changes nothing, so it is not recorded with the statements that do
@@ -61,7 +80,7 @@ function setup() {
       },
     },
   };
-  return { p: new Provisioner(deps as never), sql, removed, moves, swept, row, database, files };
+  return { p: new Provisioner(deps as never), deps, sql, removed, moves, swept, row, database, files, recorded };
 }
 
 beforeEach(() => {
@@ -178,7 +197,7 @@ describe('data rights: an indeterminate Storage tenant lookup never lets teardow
         t.row.status = 'DELETING';
         await t.p.runDelete(ref);
         expect(calls.filter((c) => /bucket|DELETE \d+ \/tenants/.test(c))).toEqual(['GET 5000 /bucket', 'POST 5000 /bucket/docs/empty', 'DELETE 5000 /bucket/docs', `DELETE 5001 /tenants/${ref}`]);
-        expect(t.swept).toEqual(['realtime', 'pooler']);
+        expect(t.swept).toEqual([`realtime ${ref}`, `pooler ${ref}`]);
         expect(t.files).toEqual([ref]);
         expect(t.sql.some((q) => /DROP DATABASE/.test(q))).toBe(true);
         expect(t.removed).toEqual([ref]);
@@ -209,11 +228,11 @@ describe('data rights: an indeterminate Storage tenant lookup never lets teardow
       t.row.pooler = 'shared';
       await t.p.teardown(t.row as never, secrets, { purgeObjects: true, bestEffort: true });
       expect(err.mock.calls.map((c) => String(c[0])).filter((l) => l.includes('keeping'))).toEqual([]);
-      expect(t.swept).toEqual(['pooler']);
+      expect(t.swept).toEqual([`pooler ${ref}`]);
       vi.restoreAllMocks();
     });
 
-    it('a delete of it completes while Storage is unavailable', async () => {
+    it('a delete of it completes while Storage is unavailable, when Storage holds no tenant for it', async () => {
       answer = (m, p) => (m === 'GET' && p === '/status' ? json(500, {}) : json(200, {}));
       const t = setup();
       t.database.exists = false;
@@ -221,6 +240,48 @@ describe('data rights: an indeterminate Storage tenant lookup never lets teardow
       expect(calls.some((c) => c.startsWith('DELETE'))).toBe(false);
       expect(t.removed).toEqual([ref]);
     });
+
+    // the registry row is the only thing that would ever come back for the tenant and its credentials
+    for (const status of ['ACTIVE', 'FAILED']) {
+      it(`${status} project deleted while Storage is down and still holds its tenant: the delete stays pending, then removes it`, async () => {
+        const err = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+        vi.spyOn(console, 'log').mockImplementation(() => undefined);
+        let down = true;
+        answer = (m, p) => (down && m === 'GET' && p === '/status' ? json(500, {}) : json(200, {}));
+        const t = setup();
+        t.database.exists = false;
+        t.row.status = status;
+        t.recorded.add(ref);
+        await t.p.delete(ref);
+        await vi.waitFor(() => expect(err.mock.calls.map((c) => String(c[0])).join('\n')).toContain('still holds the tenant'));
+        expect(t.removed).toEqual([]);
+        expect(t.row.status).toBe('DELETING');
+        expect(err.mock.calls.map((c) => String(c[0])).filter((l) => l.includes('keeping the Storage tenant and database'))).toEqual([]);
+
+        down = false;
+        expect(await recoverStuck(t.p, 0)).toEqual([ref]);
+        expect(calls).toContain(`DELETE 5001 /tenants/${ref}`);
+        expect(t.removed).toEqual([ref]);
+      });
+    }
+  });
+
+  it("a delete removes this project's files from the storage volume and no other project's", async () => {
+    vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const other = 'jihgfedcba';
+    const dir = mkdtempSync(join(tmpdir(), 'mb-teardown-'));
+    const paths = (r: string) => [`local/${r}/docs/a.txt/v1`, `multiparts/up-${r}/local/${r}/docs/big.bin/v1/part-1`];
+    for (const f of [...paths(ref), ...paths(other)]) {
+      mkdirSync(dirname(join(dir, f)), { recursive: true });
+      writeFileSync(join(dir, f), 'x');
+    }
+    answer = () => json(200, []);
+    const t = setup();
+    t.deps.storageFiles = new StorageFiles(dir);
+    await t.p.runDelete(ref);
+    expect(paths(ref).map((f) => existsSync(join(dir, f)))).toEqual([false, false]);
+    expect(paths(other).map((f) => existsSync(join(dir, f)))).toEqual([true, true]);
+    rmSync(dir, { recursive: true, force: true });
   });
 
   it('a confirmed absence (empty 404) skips the purge and still deletes', async () => {

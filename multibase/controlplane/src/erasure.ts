@@ -14,6 +14,25 @@ export interface ErasureResult {
   storage_objects: number;
   auth_user_deleted: boolean;
   auth_rows: number;
+  // Unfinished resumable uploads of the project that could not be attributed to anyone, so may include this user's: they are gone by
+  // `removed_by`. null: there are none.
+  unattributed_uploads: { count: number; removed_by: string } | null;
+}
+
+// S3 multipart uploads are recorded with their owner (the upload and each part). Removing the records (parts cascade) makes the upload
+// unfinishable and lets its bucket be deleted; the files are StorageFiles'. Without an owner: every pending upload of the project.
+// Returns the upload ids.
+export async function removeMultipartRecords(db: Db, ref: string, secrets: ProjectSecrets, ownerId?: string): Promise<string[]> {
+  return asService(db, ref, secrets, 'stor', 'erasure', async (c: pg.Client) => {
+    // made by Storage's own migrations: absent until it first served the project
+    if (!(await c.query<{ ok: boolean }>("SELECT to_regclass('storage.s3_multipart_uploads') IS NOT NULL AS ok")).rows[0]?.ok) return [];
+    const where = ownerId === undefined ? '' : ' WHERE u.owner_id = $1 OR EXISTS (SELECT 1 FROM storage.s3_multipart_uploads_parts p WHERE p.upload_id = u.id AND p.owner_id = $1)';
+    const params = ownerId === undefined ? [] : [ownerId];
+    const removed = await c.query<{ id: string }>(`DELETE FROM storage.s3_multipart_uploads u${where} RETURNING u.id`, params);
+    const left = await c.query(`SELECT 1 FROM storage.s3_multipart_uploads u${where} LIMIT 1`, params);
+    if ((left.rowCount ?? 0) > 0) throw new Error('pending multipart uploads remain after deletion');
+    return removed.rows.map((r) => r.id);
+  });
 }
 
 // Auth tables whose foreign key to auth.users is ON DELETE SET NULL / SET DEFAULT (today auth.scim_users). Once GoTrue deletes the user
@@ -67,8 +86,12 @@ export async function eraseUser(
   const asAuth = <T>(fn: (c: pg.Client) => Promise<T>): Promise<T> => asService(deps.db, row.ref, secrets, 'auth', 'erasure', fn);
   const asStor = <T>(fn: (c: pg.Client) => Promise<T>): Promise<T> => asService(deps.db, row.ref, secrets, 'stor', 'erasure', fn);
 
+  const multipart = new Set<string>();
   // Lists the user's objects, deletes them through the Storage API (so the files go too) and fails unless none is left.
   const purgeObjects = async (): Promise<number> => {
+    for (const id of await removeMultipartRecords(deps.db, row.ref, secrets, userId)) multipart.add(id);
+    // every id so far, again in the second pass: a part that was being written while its record went
+    await deps.storageFiles.removeMultipartUploads(row.ref, multipart);
     const owned = await asStor((c) => c.query<{ bucket_id: string; name: string }>(OWNED_SQL, [userId]));
     const byBucket = new Map<string, string[]>();
     for (const o of owned.rows) byBucket.set(o.bucket_id, [...(byBucket.get(o.bucket_id) ?? []), o.name]);
@@ -106,11 +129,16 @@ export async function eraseUser(
   });
   if (res.status !== 200 && res.status !== 404) throw new Error(`GoTrue delete user failed (${res.status}): ${res.body.slice(0, 200)}`);
 
+  let unattributed: ErasureResult['unattributed_uploads'] = null;
   if (row.storage !== 'off') {
     // objects uploaded with the still-valid JWT since the first pass
     storageObjects += await purgeObjects();
     // Storage keeps a resumable upload's sidecar (object name, type) after the object is gone, whoever deleted it
     await deps.storageFiles.removeStaleSidecars(row.ref);
+    // An unfinished resumable upload records no user. The expired ones nobody can resume, so they go; the others may be another
+    // user's upload in progress, so they stay until they expire and the hourly sweep takes them. Reported, not hidden.
+    const left = await deps.storageFiles.removeExpiredUploads(row.ref);
+    if (left.pending > 0 && left.goneBy) unattributed = { count: left.pending, removed_by: left.goneBy.toISOString() };
   }
 
   authRows += await asAuth(async (c) => {
@@ -134,7 +162,7 @@ export async function eraseUser(
     return n + (audit.rowCount ?? 0);
   });
 
-  return { storage_objects: storageObjects, auth_user_deleted: res.status === 200, auth_rows: authRows };
+  return { storage_objects: storageObjects, auth_user_deleted: res.status === 200, auth_rows: authRows, unattributed_uploads: unattributed };
 }
 
 export async function runAuditPurge(registry: Pick<Registry, 'list' | 'secretsOf'>, db: Db): Promise<void> {

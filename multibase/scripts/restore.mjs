@@ -27,10 +27,12 @@ if (args.length !== 1) {
 const dir = resolve(args[0]);
 
 const manifest = JSON.parse(readFileSync(join(dir, MANIFEST), 'utf8'));
-for (const [name, sum] of Object.entries(manifest.files)) {
+// every part must be listed and match, before anything is created or written: a part with no checksum is unverified, not fine
+for (const name of ['.env', ...VOLUMES.map(archiveName)]) {
+  const sum = manifest.files?.[name];
+  if (!/^[0-9a-f]{64}$/.test(sum ?? '')) throw new Error(`${MANIFEST} has no checksum for ${name}: the backup is incomplete or altered`);
   if (sha256File(join(dir, name)) !== sum) throw new Error(`${name} does not match its checksum in ${MANIFEST}: the backup is damaged`);
 }
-for (const v of VOLUMES) if (!manifest.files[archiveName(v)]) throw new Error(`the backup has no ${archiveName(v)}`);
 
 const project = projectArg ?? installId(root);
 const image = imageArg ?? `${project}-controlplane`;
