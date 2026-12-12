@@ -3,11 +3,12 @@
 // The control-plane API is called through `docker exec` into the controlplane container, so no secret is read or printed here;
 // the dashboard path (Caddy basic auth) is checked too when DASHBOARD_PASSWORD is set in the environment.
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomInt } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { installId, selectInstallContainers } from './install-containers.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const results = [];
@@ -155,10 +156,11 @@ const created = [];
 async function createProject(name, flags) {
   const r = api('POST', '/api/projects', { name, realtime: REALTIME, storage: true, functions: true, ...flags });
   eq(r.status, 202, 'POST /api/projects');
+  // tracked for cleanup the moment the create succeeded, before any assertion about its shape can throw
+  if (typeof r.json?.ref === 'string') created.push(r.json.ref);
   const keys = ['ref', 'name', 'status', 'realtime', 'storage', 'functions', 'pooler', 'created_at', 'updated_at', 'url'];
   for (const k of keys) must(k in r.json, `project JSON lacks ${k}`);
   eq(r.json.url, `http://${r.json.ref}.localhost`, 'project url');
-  created.push(r.json.ref);
   return r.json.ref;
 }
 
@@ -215,24 +217,6 @@ try {
     return 'with and without the password';
   });
 
-  await check('studio: container healthy, meta up, and its project list equals the control plane list through the compose network', async () => {
-    const studio = containerOf('studio');
-    const meta = containerOf('meta');
-    must(studio && meta, 'studio and meta containers must be running (docker compose up -d --build)');
-    eq(docker(['inspect', '-f', '{{.State.Health.Status}}', studio]).out, 'healthy', 'studio health');
-    eq(docker(['inspect', '-f', '{{.State.Running}}', meta]).out, 'true', 'meta running');
-    // from the control plane container (multibase-control, like Caddy): Studio answers without any credentials, so it must not be published
-    const code = `fetch('http://studio:3000/api/platform/projects').then(async (r) => console.log(JSON.stringify({ status: r.status, body: await r.text() })))`;
-    const got = JSON.parse(inCp(code));
-    eq(got.status, 200, 'studio /api/platform/projects');
-    const fromStudio = JSON.parse(got.body).map((p) => p.ref).sort();
-    const fromCp = api('GET', '/api/projects').json.map((p) => p.ref).sort();
-    eq(fromStudio.join(','), fromCp.join(','), 'project refs, Studio vs control plane');
-    must(fromCp.length >= 1, 'no project at all (the comparison would be vacuous)');
-    eq(docker(['port', studio]).out, '', 'studio must not publish a host port');
-    return `${fromCp.length} project(s) in both`;
-  });
-
   await check('create projects A and B (API, 202) and wait ACTIVE + healthy', async () => {
     A.ref = await createProject('e2e-a', {});
     B.ref = await createProject('e2e-b', {});
@@ -246,6 +230,25 @@ try {
       p.service = k.service_role_key;
     }
     return `${A.ref}, ${B.ref}`;
+  });
+
+  // after the creates: the lists are compared with at least this run's own projects in them, so the comparison cannot be vacuous
+  await check('studio: container healthy, meta up, and its project list equals the control plane list through the compose network', async () => {
+    const studio = containerOf('studio');
+    const meta = containerOf('meta');
+    must(studio && meta, 'studio and meta containers must be running (docker compose up -d --build)');
+    eq(docker(['inspect', '-f', '{{.State.Health.Status}}', studio]).out, 'healthy', 'studio health');
+    eq(docker(['inspect', '-f', '{{.State.Running}}', meta]).out, 'true', 'meta running');
+    // from the control plane container (multibase-control, like Caddy): Studio answers without any credentials, so it must not be published
+    const code = `fetch('http://studio:3000/api/platform/projects').then(async (r) => console.log(JSON.stringify({ status: r.status, body: await r.text() })))`;
+    const got = JSON.parse(inCp(code));
+    eq(got.status, 200, 'studio /api/platform/projects');
+    const fromStudio = JSON.parse(got.body).map((p) => p.ref).sort();
+    const fromCp = api('GET', '/api/projects').json.map((p) => p.ref).sort();
+    eq(fromStudio.join(','), fromCp.join(','), 'project refs, Studio vs control plane');
+    must(fromCp.includes(A.ref) && fromCp.includes(B.ref), 'the projects this run created are not in the list (the comparison would be vacuous)');
+    eq(docker(['port', studio]).out, '', 'studio must not publish a host port');
+    return `${fromCp.length} project(s) in both`;
   });
 
   await check('registry: every secrets blob is the project-bound v2 format (first byte 0), including the pre-existing projects', async () => {
@@ -416,6 +419,19 @@ try {
         psql('postgres', `select pg_terminate_backend(pid) from pg_stat_activity where usename = '${victim}'`);
         if (psql('postgres', `select count(*) from pg_roles where rolname = '${victim}'`) === '1') psql('postgres', `revoke connect on database app_${B.ref} from ${victim}; drop role ${victim}`);
       } catch (e) { console.error(`cleanup of ${victim}: ${e.message}`); }
+      // the negative test creates nothing when the hardening holds; if it does NOT hold, what it created must not outlive the run.
+      // A cleanup that fails is a failed check of its own, not a log line.
+      for (const [what, exists, drop] of [
+        ['database', `select count(*) from pg_database where datname = '${evil}'`, `drop database if exists ${evil} with (force)`],
+        ['role', `select count(*) from pg_roles where rolname = '${evil}'`, `drop role if exists ${evil}`],
+      ]) {
+        try {
+          if (psql('postgres', exists) !== '0') psql('postgres', drop);
+          if (psql('postgres', exists) !== '0') throw new Error(`${what} ${evil} still exists after the drop`);
+        } catch (e) {
+          results.push({ name: `cleanup of the evil ${what} ${evil}`, ok: false, detail: e.message });
+        }
+      }
     }
   });
   // dash_<ref> inherits `postgres`: the stock pg_monitor (pg_read_all_stats) would let project A read the query text of project B's sessions
@@ -551,11 +567,14 @@ try {
 
   // scripts/teardown.mjs must only ever touch this installation's containers
   await check('teardown dry run: lists this installation\'s project containers, skips another installation\'s (changes nothing)', async () => {
-    const foreign = 'auth-zzzzzzzzzz';
+    // a random 10-letter ref that nothing uses: an existing container of that name (or label) is not ours to remove, so it fails the check
+    const fixtureRef = Array.from({ length: 10 }, () => String.fromCharCode(97 + randomInt(26))).join('');
+    const foreign = `auth-${fixtureRef}`;
     for (const n of ['auth', 'rest']) eq(docker(['inspect', '-f', '{{index .Config.Labels "multibase.install"}}', `${n}-${A.ref}`]).out, 'multibase', `${n}-${A.ref} installation label`);
-    docker(['rm', '-f', foreign]);
-    const made = docker(['create', '--name', foreign, '--label', 'multibase.project=zzzzzzzzzz', '--label', 'multibase.install=e2e-other-installation', DB_IMAGE, 'true']);
+    must(docker(['ps', '-aq', '--filter', `name=^${foreign}$`]).out === '' && docker(['ps', '-aq', '--filter', `label=multibase.project=${fixtureRef}`]).out === '', `a container for the random fixture ref ${fixtureRef} already exists; run again`);
+    const made = docker(['create', '--name', foreign, '--label', `multibase.project=${fixtureRef}`, '--label', 'multibase.install=e2e-other-installation', DB_IMAGE, 'true']);
     must(made.code === 0, `could not create the foreign container: ${made.err.slice(0, 200)}`);
+    const madeId = made.out; // removed by id, and only this one
     try {
       const before = docker(['ps', '-aq', '--filter', 'label=multibase.project']).out.split('\n').filter(Boolean).length;
       const r = spawnSync('node', [join(root, 'scripts', 'teardown.mjs')], { encoding: 'utf8' });
@@ -568,7 +587,7 @@ try {
       eq(docker(['ps', '-aq', '--filter', 'label=multibase.project']).out.split('\n').filter(Boolean).length, before, 'containers after the dry run');
       return `${before - 1} own containers listed, foreign skipped`;
     } finally {
-      docker(['rm', '-f', foreign]);
+      docker(['rm', '-f', madeId]);
     }
   });
   await check('roles: SET ROLE supabase_admin fails; A role cannot connect to app_B; no superuser password in project containers', async () => {
@@ -925,10 +944,11 @@ try {
     await verifyData();
 
     // 2. docker restart of every multibase container at once (compose services and per-project containers)
-    const ids = [
-      ...docker(['ps', '-q', '--filter', 'label=com.docker.compose.project=multibase']).out.split('\n'),
-      ...docker(['ps', '-q', '--filter', 'label=multibase.project']).out.split('\n'),
-    ].filter(Boolean);
+    // per-project containers: only THIS installation's (install label, or for unlabelled legacy ones its multibase-apps network), the
+    // same selection scripts/teardown.mjs uses; another installation's containers on this daemon are not ours to restart
+    const own = selectInstallContainers(installId(root), { running: true });
+    const ids = [...docker(['ps', '-q', '--filter', 'label=com.docker.compose.project=multibase']).out.split('\n'), ...own.remove.map((c) => c.id)].filter(Boolean);
+    if (own.skipped.length > 0) console.log(`  recovery: not restarting ${own.skipped.length} container(s) of other installations: ${own.skipped.map((c) => c.name).join(', ')}`);
     must(ids.length > 0, 'no multibase container is running after compose up: nothing to restart (the restart half would be vacuous)');
     const t3 = Date.now();
     // a restart that fails (spawn error, non-zero exit) fails the check, it is not "done"
@@ -973,7 +993,9 @@ try {
     const cBefore = diskFiles('c.txt');
     // attributable personal data of each user, in the places the erasure claims to cover: phone (auth.users), IP (sessions, audit log),
     // OAuth flow state (user_id column), audit payload (actor_id)
-    for (const [u, phone, ip] of [[A, '+33700000001', '203.0.113.7'], [C, '+33700000002', '203.0.113.8']]) {
+    const PHONE_A = '+33700000001';
+    const PHONE_C = '+33700000002';
+    for (const [u, phone, ip] of [[A, PHONE_A, '203.0.113.7'], [C, PHONE_C, '203.0.113.8']]) {
       psql(
         `app_${A.ref}`,
         `update auth.users set phone='${phone}' where id='${u.userId}';
@@ -982,41 +1004,55 @@ try {
          insert into auth.audit_log_entries (instance_id, id, payload, ip_address) values ('00000000-0000-0000-0000-000000000000', gen_random_uuid(), '{"actor_id":"${u.userId}","action":"e2e_seed"}', '${ip}')`,
       );
     }
-    const personal = (u, ip) => ({
-      phone: Number(psql(`app_${A.ref}`, `select count(*) from auth.users where id='${u.userId}'`)),
+    const personal = (u, ip, phone) => ({
+      phone: Number(psql(`app_${A.ref}`, `select count(*) from auth.users where phone='${phone}'`)),
       sessionIp: Number(psql(`app_${A.ref}`, `select count(*) from auth.sessions where user_id='${u.userId}' and ip='${ip}'`)),
       flow: Number(psql(`app_${A.ref}`, `select count(*) from auth.flow_state where user_id='${u.userId}'`)),
       auditIp: Number(psql(`app_${A.ref}`, `select count(*) from auth.audit_log_entries where ip_address='${ip}'`)),
     });
-    const seeded = { a: personal(A, '203.0.113.7'), c: personal(C, '203.0.113.8') };
+    const seeded = { a: personal(A, '203.0.113.7', PHONE_A), c: personal(C, '203.0.113.8', PHONE_C) };
     for (const [who, s] of Object.entries(seeded)) must(s.phone === 1 && s.sessionIp === 1 && s.flow === 1 && s.auditIp === 1, `seed of ${who} incomplete: ${JSON.stringify(s)}`);
 
-    const r = api('DELETE', `/api/projects/${A.ref}/users/${A.userId}`);
+    // the id is sent in UPPER case: the route accepts it and must erase the lower-case user all the same (Postgres text compares)
+    const r = api('DELETE', `/api/projects/${A.ref}/users/${A.userId.toUpperCase()}`);
     eq(r.status, 200, `erasure (${JSON.stringify(r.json)})`);
+    eq(r.json.auth_user_deleted, true, 'GoTrue deleted the account');
+    must(r.json.storage_objects >= 2, `storage objects erased: ${r.json.storage_objects}`);
     // the erased user: every file and row gone
     for (const n of A_FILES) eq(diskFiles(n), 0, `file of the erased user still on disk: ${n}`);
     eq(rowsOf(A.userId), 0, 'objects of the erased user');
-    eq(JSON.stringify(personal(A, '203.0.113.7')), JSON.stringify({ phone: 0, sessionIp: 0, flow: 0, auditIp: 0 }), 'phone / session IP / flow state / audit IP of the erased user');
+    eq(JSON.stringify(personal(A, '203.0.113.7', PHONE_A)), JSON.stringify({ phone: 0, sessionIp: 0, flow: 0, auditIp: 0 }), 'phone / session IP / flow state / audit IP of the erased user');
     // the bystander: nothing of hers was touched
     eq(diskFiles('c.txt'), cBefore, "bystander's file on disk");
     eq(rowsOf(C.userId), 1, "bystander's object row");
-    eq(JSON.stringify(personal(C, '203.0.113.8')), JSON.stringify(seeded.c), "bystander's phone / session IP / flow state / audit IP");
+    eq(JSON.stringify(personal(C, '203.0.113.8', PHONE_C)), JSON.stringify(seeded.c), "bystander's phone / session IP / flow state / audit IP");
     const stillThere = await http(url(A, '/storage/v1/object/docs/c.txt'), { headers: { authorization: `Bearer ${A.service}` } });
     eq(stillThere.status, 200, "bystander's object is still downloadable");
     eq(stillThere.text, 'hello from the bystander', "bystander's object content");
     eq(Number(psql(`app_${A.ref}`, `select count(*) from auth.users where id='${A.userId}'`)), 0, 'auth.users rows');
-    const cols = psql(`app_${A.ref}`, "select table_name || '.' || column_name from information_schema.columns where table_schema='auth' and column_name in ('user_id','email','phone','ip_address')").split('\n');
+    // every auth column that can hold the erased user's identifier, phone or IP is scanned for her seeded value; the bystander's own
+    // phone/IP values (a different value in the same columns) must still be there, so a scan that matches nothing cannot pass vacuously
+    const cols = psql(`app_${A.ref}`, "select table_name || '.' || column_name from information_schema.columns where table_schema='auth' and column_name in ('user_id','email','phone','ip_address','ip')").split('\n');
+    const preds = (alias) => ({
+      user_id: [`user_id::text='${A.userId}'`, `user_id::text='${C.userId}'`],
+      email: [`email::text='${A.email}'`, `email::text='${C.email}'`],
+      phone: [`phone::text='${PHONE_A}'`, `phone::text='${PHONE_C}'`],
+      ip_address: [`ip_address::text='203.0.113.7'`, `ip_address::text='203.0.113.8'`],
+      ip: [`host(ip)='203.0.113.7'`, `host(ip)='203.0.113.8'`], // inet: ::text would append /32
+    })[alias];
     let scanned = 0;
+    const bystanderSeen = new Set();
     for (const tc of cols) {
       const [t, c] = tc.split('.');
-      if (c !== 'user_id' && c !== 'email') continue;
-      const pred = c === 'user_id' ? `user_id::text='${A.userId}'` : `email::text='${A.email}'`;
-      eq(Number(psql(`app_${A.ref}`, `select count(*) from auth."${t}" where ${pred}`)), 0, `auth.${t}.${c}`);
+      const [erased, bystander] = preds(c);
+      eq(Number(psql(`app_${A.ref}`, `select count(*) from auth."${t}" where ${erased}`)), 0, `auth.${t}.${c}`);
+      if (Number(psql(`app_${A.ref}`, `select count(*) from auth."${t}" where ${bystander}`)) > 0) bystanderSeen.add(c);
       scanned++;
     }
+    for (const c of ['user_id', 'phone', 'ip_address', 'ip']) must(bystanderSeen.has(c), `no bystander value in any auth.*.${c} column after the erasure: the scan of ${c} proves nothing, or her data was erased too`);
     eq(Number(psql(`app_${A.ref}`, `select count(*) from auth.audit_log_entries where payload::text like '%${A.userId}%' or payload::text like '%${A.email}%'`)), 0, 'audit_log_entries mentioning the user');
     eq(Number(psql(`app_${A.ref}`, `select count(*) from storage.objects where owner_id='${A.userId}'`)), 0, 'storage.objects rows');
-    return `${scanned} user_id/email columns scanned, plus audit payloads; ${A_FILES.length} files of the erased user gone, the bystander's file and rows intact`;
+    return `${scanned} user_id/email/phone/ip columns scanned, plus audit payloads; ${A_FILES.length} files of the erased user gone, the bystander's file and rows intact`;
   });
 
   await check('crash during create: restart control plane mid-create -> clean outcome, no orphans', async () => {
@@ -1053,6 +1089,31 @@ try {
     api('DELETE', `/api/projects/${ref}`);
     await waitStatus(ref, 'GONE', 180_000);
     return `status at kill: ${atKill}; settled as ${st}`;
+  });
+
+  // A registry restored from an older backup is nonempty and does not know newer projects: their data must survive a control-plane start.
+  await check('reconcile: an orphan database (no registry row) is logged once with [ORPHAN] and left in place unless MULTIBASE_RECONCILE_PRUNE=1', async () => {
+    const prune = docker(['exec', CP, 'printenv', 'MULTIBASE_RECONCILE_PRUNE']).out;
+    if (prune === '1') return 'skipped: MULTIBASE_RECONCILE_PRUNE=1 in the control plane (pruning is the intended behaviour there)';
+    const orphan = Array.from({ length: 10 }, () => String.fromCharCode(97 + randomInt(26))).join('');
+    eq(psql('postgres', `select count(*) from pg_database where datname='app_${orphan}'`), '0', 'the random orphan name is already taken');
+    // from template0: template1 is held open by the control plane's admin pool, and a copy of it would fail
+    psql('postgres', `create database app_${orphan} template template0`);
+    try {
+      const since = new Date(Date.now() - 1000).toISOString();
+      docker(['restart', CP]);
+      await waitFor('control plane back', () => { try { return api('GET', '/api/projects').status === 200; } catch { return false; } }, 90_000);
+      const logs = await waitFor('the [ORPHAN] log line', () => {
+        const l = docker(['logs', '--since', since, CP]);
+        const text = `${l.out}\n${l.err}`;
+        return text.includes(`[ORPHAN] ${orphan}`) ? text : undefined;
+      }, 120_000, 2000);
+      eq(logs.split('\n').filter((l) => l.startsWith(`[ORPHAN] ${orphan}`)).length, 1, 'number of [ORPHAN] lines for the orphan in this run');
+      eq(psql('postgres', `select count(*) from pg_database where datname='app_${orphan}'`), '1', 'the orphan database was dropped without MULTIBASE_RECONCILE_PRUNE=1');
+      return `orphan app_${orphan} reported and kept`;
+    } finally {
+      try { psql('postgres', `drop database if exists app_${orphan}`); } catch (e) { results.push({ name: `cleanup of the orphan database app_${orphan}`, ok: false, detail: e.message }); }
+    }
   });
 
   const projectsToDelete = [A, B];

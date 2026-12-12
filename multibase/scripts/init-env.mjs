@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 // Generates .env with random secrets. Never overwrites an existing .env.
 import { randomBytes } from 'node:crypto';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CADDY_IMAGE, hashPassword } from './caddy-hash.mjs';
-import { addedKeys as added, alnum, appendEnvPairs, hex } from './env-keys.mjs';
+import { addedKeys as added, alnum, appendEnvPairs, hex, writeEnvAtomic } from './env-keys.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const envPath = join(root, '.env');
@@ -52,7 +52,7 @@ const lines = [
   ...(process.argv.includes('--realtime') ? ['COMPOSE_PROFILES=realtime', 'REALTIME_ENABLED=1'] : []),
   '',
 ];
-writeFileSync(envPath, lines.join('\n'), { mode: 0o600, flag: 'wx' });
+writeEnvAtomic(envPath, lines.join('\n'), { create: true }); // never overwrites, never leaves a half-written file
 
 console.log('wrote .env');
 console.log(`dashboard username: ${dashboardUser}`);

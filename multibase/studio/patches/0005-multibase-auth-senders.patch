@@ -1,0 +1,73 @@
+diff --git a/apps/studio/lib/api/self-hosted/auth-senders.ts b/apps/studio/lib/api/self-hosted/auth-senders.ts
+index 60c6179..4f7573e 100644
+--- a/apps/studio/lib/api/self-hosted/auth-senders.ts
++++ b/apps/studio/lib/api/self-hosted/auth-senders.ts
+@@ -1,11 +1,17 @@
+-import { fetchPost } from '@/data/fetchers'
+-import { constructHeaders, parseJsonBody } from '@/lib/api/apiHelpers'
++import { parseJsonBody } from '@/lib/api/apiHelpers'
+ import { createApiHandlers } from '@/lib/api/apiWrapper'
++import { getProjectScope } from '@/lib/api/multibase/project'
+ 
+ /**
+  * POST handler for the self-hosted GoTrue endpoints that send an email or SMS (invite, magic
+  * link, OTP, password recovery). Forwards only `field` from the request body, authenticated
+  * with the service role key, and passes upstream errors through with their status code.
++ *
++ * multibase: the target is the selected project (`$ref` of the route), not SUPABASE_URL /
++ * SUPABASE_SERVICE_KEY, which are not set in a multi-project stack. Its URL and service key come
++ * from the same per-request scope as the admin client, and the call goes through the gateway
++ * (`scope.fetch` sets the project's Host header; the global fetch ignores one). The key stays on
++ * the server. Without CONTROLPLANE_URL the scope is the upstream env vars and the global fetch.
+  */
+ export function createAuthSenderHandlers(
+   endpoint: 'invite' | 'magiclink' | 'otp' | 'recover',
+@@ -14,22 +20,34 @@ export function createAuthSenderHandlers(
+   return createApiHandlers({
+     POST: async ({ request }) => {
+       const body = await parseJsonBody<Partial<Record<typeof field, string>>>(request)
+-      const headers = constructHeaders({
+-        'Content-Type': 'application/json',
+-        Accept: 'application/json',
+-        Authorization: `Bearer ${process.env.SUPABASE_SERVICE_KEY}`,
+-      })
++      const scope = getProjectScope()
+ 
+-      const response = await fetchPost(
+-        `${process.env.SUPABASE_URL}/auth/v1/${endpoint}`,
+-        { [field]: body[field] },
+-        { headers }
+-      )
+-      if (response.error) {
+-        const { code, message } = response.error
+-        return Response.json({ message }, { status: code ?? 500 })
++      const upstream = await scope.fetch(`${scope.url}/auth/v1/${endpoint}`, {
++        method: 'POST',
++        headers: {
++          'Content-Type': 'application/json',
++          Accept: 'application/json',
++          Authorization: `Bearer ${scope.serviceKey}`,
++          apikey: scope.serviceKey,
++        },
++        body: JSON.stringify({ [field]: body[field] }),
++      })
++      const text = await upstream.text()
++      let json: Record<string, unknown> | undefined
++      try {
++        json = text ? (JSON.parse(text) as Record<string, unknown>) : undefined
++      } catch {
++        json = undefined
++      }
++      if (!upstream.ok) {
++        const message =
++          [json?.msg, json?.message, json?.error_description, json?.error].find(
++            (m): m is string => typeof m === 'string' && m !== ''
++          ) ??
++          (text.slice(0, 200) || `An error has occurred: ${upstream.status}`)
++        return Response.json({ message }, { status: upstream.status || 500 })
+       }
+-      return Response.json(response)
++      return Response.json(json ?? {})
+     },
+   })
+ }

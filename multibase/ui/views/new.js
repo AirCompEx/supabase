@@ -4,7 +4,9 @@ import { api, enc } from '../lib/api.js';
 import { alertBox, errorMessage } from '../lib/components.js';
 
 const SERVICES = [
-  { key: 'realtime', label: 'Realtime', desc: 'Subscribe to database changes over websockets.', on: true },
+  // Off by default: the stack ships with shared Realtime disabled (REALTIME_ENABLED=0) and the control plane refuses a project that asks
+  // for it (422). The UI has no capabilities endpoint to learn otherwise, so the owner who runs Realtime switches it on here.
+  { key: 'realtime', label: 'Realtime', desc: 'Subscribe to database changes over websockets. Needs Realtime enabled in this stack (REALTIME_ENABLED=1).', on: false },
   { key: 'storage', label: 'Storage', desc: 'Store and serve files with per-user access rules.', on: true },
   { key: 'functions', label: 'Edge Functions', desc: 'Run server-side TypeScript in its own container.', on: false },
 ];

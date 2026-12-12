@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-import { reconcile } from '../src/reconcile.js';
-import type { Provisioner } from '../src/provision.js';
+import { reconcile, reconcileUntilDone } from '../src/reconcile.js';
+import { Provisioner } from '../src/provision.js';
 
 function fakeProvisioner(opts: { rows: number; dbs: string[]; prune: boolean; containers?: string[] }) {
   const removeOrphan = vi.fn(async () => undefined);
@@ -35,9 +35,120 @@ describe('reconcile', () => {
     expect(removeOrphan).not.toHaveBeenCalled();
   });
 
-  it('prunes those orphans when MULTIBASE_RECONCILE_PRUNE=1', async () => {
+  it('prunes those orphans, data included, when MULTIBASE_RECONCILE_PRUNE=1', async () => {
     const { p, removeOrphan } = fakeProvisioner({ rows: 0, dbs: ['app_abcdefghij'], prune: true });
     await reconcile(p);
-    expect(removeOrphan).toHaveBeenCalledWith('abcdefghij');
+    expect(removeOrphan).toHaveBeenCalledWith('abcdefghij', { purgeData: true });
+  });
+
+  // B3: a registry restored from an older backup is nonempty but does not know newer projects; their data is the only copy
+  it('without the flag an orphan of a NONEMPTY registry loses its runtime only (purgeData false) and is logged once with [ORPHAN]', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const { p, removeOrphan } = fakeProvisioner({ rows: 1, dbs: ['app_abcdefghij'], prune: false });
+    await reconcile(p);
+    expect(removeOrphan).toHaveBeenCalledTimes(1);
+    expect(removeOrphan).toHaveBeenCalledWith('abcdefghij', { purgeData: false });
+    const orphanLines = warn.mock.calls.filter((c) => String(c[0]).startsWith('[ORPHAN] abcdefghij'));
+    expect(orphanLines).toHaveLength(1);
+    warn.mockRestore();
+  });
+
+  it('with the flag a nonempty registry orphan is removed with its data and no [ORPHAN] warning is logged', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const { p, removeOrphan } = fakeProvisioner({ rows: 1, dbs: ['app_abcdefghij'], prune: true });
+    await reconcile(p);
+    expect(removeOrphan).toHaveBeenCalledWith('abcdefghij', { purgeData: true });
+    expect(warn).not.toHaveBeenCalled();
+    warn.mockRestore();
+    log.mockRestore();
+  });
+});
+
+describe('Provisioner.removeOrphan', () => {
+  const ref = 'abcdefghij';
+  function setup() {
+    const calls: string[] = [];
+    const deps = {
+      cfg: { realtimeEnabled: true },
+      caddy: { removeRoute: async () => void calls.push('caddy route') },
+      docker: { remove: async (n: string) => void calls.push(`container ${n}`) },
+      functionsStore: { removeProject: async () => void calls.push('functions dir') },
+      storage: { available: async () => true, deleteTenant: async () => void calls.push('storage tenant') },
+      realtime: { available: async () => true, deleteTenant: async () => void calls.push('realtime tenant') },
+      pooler: { available: async () => true, deleteTenant: async () => void calls.push('pooler tenant') },
+      db: { admin: { query: async (s: string) => (calls.push(`sql ${s.split(' ').slice(0, 3).join(' ')}`), { rows: [], rowCount: 0 }) } },
+    };
+    return { p: new Provisioner(deps as never), calls };
+  }
+
+  it('purgeData false: containers, route and tenants go; the database, roles, Storage tenant and functions source stay', async () => {
+    const { p, calls } = setup();
+    await p.removeOrphan(ref, { purgeData: false });
+    expect(calls).toContain('caddy route');
+    expect(calls.filter((c) => c.startsWith('container '))).toHaveLength(3);
+    expect(calls).not.toContain('storage tenant');
+    expect(calls).not.toContain('functions dir');
+    expect(calls.some((c) => c.startsWith('sql'))).toBe(false); // no DROP DATABASE / DROP ROLE, no slot clean-up
+  });
+
+  it('purgeData true: everything goes, the database last', async () => {
+    const { p, calls } = setup();
+    await p.removeOrphan(ref, { purgeData: true });
+    expect(calls).toContain('storage tenant');
+    expect(calls).toContain('functions dir');
+    expect(calls.some((c) => c.startsWith('sql DROP DATABASE'))).toBe(true);
+  });
+});
+
+describe('B1: the startup reconcile is retried until one run succeeds', () => {
+  it('retries a failing run with 5 s, 15 s, 60 s and then 60 s again, and stops after the first success', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const waits: number[] = [];
+    let n = 0;
+    const run = vi.fn(async () => {
+      if (++n <= 5) throw new Error('registry down');
+    });
+    const attempts = await reconcileUntilDone(run, { sleep: async (ms) => void waits.push(ms) });
+    expect(attempts).toBe(6);
+    expect(run).toHaveBeenCalledTimes(6);
+    expect(waits).toEqual([5_000, 15_000, 60_000, 60_000, 60_000]);
+    vi.restoreAllMocks();
+  });
+
+  it('a first-time success runs once and never sleeps', async () => {
+    const sleep = vi.fn(async () => undefined);
+    expect(await reconcileUntilDone(async () => undefined, { sleep })).toBe(1);
+    expect(sleep).not.toHaveBeenCalled();
+  });
+
+  it('never overlaps two runs: the next attempt starts only after the previous one finished and its wait elapsed', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    let running = 0;
+    let peak = 0;
+    let n = 0;
+    const run = async (): Promise<void> => {
+      running++;
+      peak = Math.max(peak, running);
+      await new Promise((r) => setTimeout(r, 5));
+      running--;
+      if (++n < 3) throw new Error('slow failure');
+    };
+    await reconcileUntilDone(run, { sleep: () => new Promise((r) => setTimeout(r, 1)) });
+    expect(peak).toBe(1);
+    expect(n).toBe(3);
+    vi.restoreAllMocks();
+  });
+
+  it('is not awaited by the caller that wants to keep serving: the promise is pending while the run is', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const done = reconcileUntilDone(() => gate);
+    const state = await Promise.race([done.then(() => 'done'), Promise.resolve('pending')]);
+    expect(state).toBe('pending');
+    release();
+    expect(await done).toBe(1);
   });
 });

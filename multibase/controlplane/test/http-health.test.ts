@@ -23,6 +23,13 @@ beforeAll(async () => {
       pump();
       return;
     }
+    if (req.url === '/dribble') {
+      // never idle for longer than the inactivity timeout, never finishes
+      res.writeHead(200);
+      const t = setInterval(() => res.write('x'), 20);
+      res.on('close', () => clearInterval(t));
+      return;
+    }
     res.writeHead(200).end('small');
   });
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
@@ -45,6 +52,27 @@ describe('httpCall response cap', () => {
 
   it('a status-only probe discards the body whatever its size', async () => {
     expect(await httpCall({ host: '127.0.0.1', port, path: '/big', discardBody: true })).toEqual({ status: 200, body: '' });
+  });
+
+  // B4: req.setTimeout is an inactivity timer; a peer that sends a byte every 20 ms never trips it
+  it('a response that dribbles bytes past the limit is cut by the wall-clock deadline (buffered and discarded alike)', async () => {
+    const t0 = Date.now();
+    await expect(httpCall({ host: '127.0.0.1', port, path: '/dribble', timeoutMs: 300 })).rejects.toThrow(/deadline of 300 ms exceeded calling GET \/dribble/);
+    await expect(httpCall({ host: '127.0.0.1', port, path: '/dribble', timeoutMs: 300, discardBody: true })).rejects.toThrow(/deadline of 300 ms exceeded/);
+    expect(Date.now() - t0).toBeLessThan(2000);
+  });
+
+  it('the deadline timer is cleared when the call settles (a finished call leaves nothing running)', async () => {
+    const set = vi.spyOn(globalThis, 'setTimeout');
+    const clear = vi.spyOn(globalThis, 'clearTimeout');
+    try {
+      expect(await httpCall({ host: '127.0.0.1', port, path: '/small', timeoutMs: 60_000 })).toEqual({ status: 200, body: 'small' });
+      const deadline = set.mock.results.find((_r, i) => set.mock.calls[i]![1] === 60_000)!.value;
+      expect(clear).toHaveBeenCalledWith(deadline);
+    } finally {
+      set.mockRestore();
+      clear.mockRestore();
+    }
   });
 });
 

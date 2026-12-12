@@ -6,7 +6,33 @@ import { REF_RE } from './sql.js';
 
 const log = (msg: string): void => console.log(`[reconcile] ${msg}`);
 
-const refOf = (s: string, re: RegExp): string | undefined => {
+// Waits before the 2nd, 3rd and 4th attempt of the startup reconcile; the last value repeats for every attempt after that.
+export const RECONCILE_RETRY_MS: readonly number[] = [5_000, 15_000, 60_000];
+
+// Runs the whole startup reconcile until one run returns without throwing (a thrown run is a transient failure of the registry, Docker,
+// Caddy or a listing: per-project failures are caught inside reconcile and retried by the periodic repair). Strictly sequential: the
+// next attempt starts only after the previous one ended and its wait elapsed, so two runs never overlap. The caller does not await it
+// before serving. Returns the number of attempts it took.
+export async function reconcileUntilDone(
+  run: () => Promise<void>,
+  opts: { delaysMs?: readonly number[]; sleep?: (ms: number) => Promise<void> } = {},
+): Promise<number> {
+  const delays = opts.delaysMs ?? RECONCILE_RETRY_MS;
+  const wait = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await run();
+      if (attempt > 1) log(`succeeded on attempt ${attempt}`);
+      return attempt;
+    } catch (err) {
+      const next = delays[Math.min(attempt - 1, delays.length - 1)] ?? 60_000;
+      console.error(`[reconcile] attempt ${attempt} failed, retrying in ${next / 1000} s: ${err instanceof Error ? err.stack : String(err)}`);
+      await wait(next);
+    }
+  }
+}
+
+const refOf =(s: string, re: RegExp): string | undefined => {
   const m = re.exec(s);
   return m?.[1] !== undefined && REF_RE.test(m[1]) ? m[1] : undefined;
 };
@@ -48,12 +74,16 @@ export async function reconcile(p: Provisioner): Promise<void> {
     return;
   }
   for (const ref of orphans) {
-    log(`removing orphan ${ref}`);
     await p
       .locked(ref, async () => {
         // the listing is old: a project created since then is not an orphan
         if (await registry.get(ref)) return;
-        await p.removeOrphan(ref);
+        // A restored (older) registry makes projects created after the backup look like orphans, and their data is the only copy:
+        // without MULTIBASE_RECONCILE_PRUNE=1 only the runtime (containers, route) goes; the database, roles, Storage tenant and
+        // functions source stay, and the orphan is reported once per run.
+        if (cfg.prune) log(`removing orphan ${ref} with its data (MULTIBASE_RECONCILE_PRUNE=1)`);
+        else console.warn(`[ORPHAN] ${ref} has no registry row: containers and route removed, data (database, roles, Storage tenant, functions source) left in place; set MULTIBASE_RECONCILE_PRUNE=1 to remove it`);
+        await p.removeOrphan(ref, { purgeData: cfg.prune });
       })
       .catch((e: unknown) => console.error(`[reconcile] orphan ${ref}: ${String(e)}`));
   }

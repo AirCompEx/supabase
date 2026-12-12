@@ -128,7 +128,7 @@ describe('dash_<ref> for existing projects', () => {
     expect(query).toHaveBeenCalledTimes(1);
   });
 
-  it('startup reconcile makes a PAUSED project without a pooler get the role too, and a dash_ role of a deleted project is swept as an orphan', async () => {
+  it('startup reconcile makes a PAUSED project without a pooler get the role too, and a dash_ role of a deleted project is reported as an orphan', async () => {
     const secrets = newProjectSecrets();
     const ensureDatabase = vi.fn(async () => undefined);
     const removeOrphan = vi.fn(async () => undefined);
@@ -151,7 +151,8 @@ describe('dash_<ref> for existing projects', () => {
     } as unknown as Provisioner;
     await reconcile(p);
     expect(ensureDatabase).toHaveBeenCalledWith(paused, secrets);
-    expect(removeOrphan).toHaveBeenCalledWith('zzzzzzzzzz');
+    // MULTIBASE_RECONCILE_PRUNE is off: the orphan role is found, its runtime goes, its data is left (B3)
+    expect(removeOrphan).toHaveBeenCalledWith('zzzzzzzzzz', { purgeData: false });
   });
 });
 

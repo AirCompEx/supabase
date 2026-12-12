@@ -1,6 +1,7 @@
 // Dev-only mock of the control-plane API. Node built-ins only. Not part of the product.
 // Usage: node ui/dev/mock-server.mjs [port]   (default 4173, bound to 127.0.0.1)
 // Name a project with "fail" in it to see FAILED; POST /__mock/shutdown stops the server.
+// Realtime is refused on create (422) unless MOCK_REALTIME=1, as on a stack with REALTIME_ENABLED=0.
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { randomBytes, randomUUID } from 'node:crypto';
@@ -11,6 +12,9 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const PORT = Number(process.argv[2] ?? process.env.PORT ?? 4173);
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8' };
 const LATENCY_MS = 150;
+// Like the real stack, where shared Realtime is off unless REALTIME_ENABLED=1: a create asking for it is refused with 422.
+// MOCK_REALTIME=1 pretends Realtime is running.
+const REALTIME_ENABLED = process.env.MOCK_REALTIME === '1';
 
 const ref = () => Array.from(randomBytes(10), (b) => String.fromCharCode(97 + (b % 26))).join('');
 const iso = (offsetMs = 0) => new Date(Date.now() - offsetMs).toISOString();
@@ -50,6 +54,7 @@ async function api(req, res, path) {
     if (m === 'POST') {
       const b = await readBody(req);
       if (!b || typeof b.name !== 'string' || !b.name.trim()) return json(res, 400, { error: 'name is required' });
+      if (b.realtime && !REALTIME_ENABLED) return json(res, 422, { error: 'realtime is not running in this stack (REALTIME_ENABLED=0)', code: 'unsupported' });
       const p = add({
         name: b.name.trim(), status: 'CREATING',
         realtime: b.realtime ? 'shared' : 'off', storage: b.storage ? 'shared' : 'off', functions: b.functions ? 'dedicated' : 'off',

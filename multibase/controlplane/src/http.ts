@@ -24,10 +24,26 @@ export const DEFAULT_MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 
 // One minimal HTTP client for every internal call (Docker socket, Caddy admin socket, storage, GoTrue via Caddy).
 // It never follows redirects, always carries a timeout and never buffers more than maxBytes of a response.
+//
+// timeoutMs is two limits: socket inactivity (req.setTimeout) and a wall-clock deadline from the start of the call. The second one is
+// what stops a peer that keeps a response alive by dribbling a byte every few seconds, which never trips the inactivity timer.
 export function httpCall(opts: HttpOptions): Promise<HttpResult> {
-  return new Promise((resolve, rejectRaw) => {
+  return new Promise((resolveRaw, rejectRaw) => {
     let failure: Error | undefined; // set by us before destroying the socket, so the socket's own "aborted" error does not mask it
-    const reject = (err: unknown): void => rejectRaw(failure ?? err);
+    const limitMs = opts.timeoutMs ?? 15_000;
+    const label = `${opts.method ?? 'GET'} ${opts.path}`;
+    const deadline = setTimeout(() => {
+      failure ??= new Error(`deadline of ${limitMs} ms exceeded calling ${label}`);
+      req.destroy(failure);
+    }, limitMs);
+    const resolve = (r: HttpResult): void => {
+      clearTimeout(deadline);
+      resolveRaw(r);
+    };
+    const reject = (err: unknown): void => {
+      clearTimeout(deadline);
+      rejectRaw(failure ?? err);
+    };
     const payload = opts.body === undefined ? undefined : typeof opts.body === 'string' ? opts.body : JSON.stringify(opts.body);
     const headers: Record<string, string> = { ...opts.headers };
     if (payload !== undefined) {
@@ -66,7 +82,7 @@ export function httpCall(opts: HttpOptions): Promise<HttpResult> {
         res.on('error', reject);
       },
     );
-    req.setTimeout(opts.timeoutMs ?? 15_000, () => req.destroy(new Error(`timeout calling ${opts.method ?? 'GET'} ${opts.path}`)));
+    req.setTimeout(limitMs, () => req.destroy(new Error(`timeout calling ${label}`)));
     req.on('error', reject);
     if (payload !== undefined) req.write(payload);
     req.end();

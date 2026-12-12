@@ -181,10 +181,18 @@ export async function buildServer(p: Provisioner): Promise<FastifyInstance> {
       api.post('/realtime/reregister', async () => p.reregisterRealtimeTenants());
 
       api.delete('/projects/:ref/users/:userId', { schema: { params: userParams } }, async (req) => {
-        const { ref, userId } = req.params as { ref: string; userId: string };
-        const row = await p.require(ref);
-        if (row.status !== 'ACTIVE') throw new ConflictError(`project is ${row.status}; user erasure needs an ACTIVE project`);
-        return p.locked(ref, () => eraseUser({ cfg, db: p.deps.db, storage: p.deps.storage }, row, registry.secretsOf(row), userId));
+        const { ref, userId: typed } = req.params as { ref: string; userId: string };
+        // the route accepts upper-case hex; Postgres text comparisons in the erasure are on the lower-case form
+        const userId = typed.toLowerCase();
+        const notActive = (r: ProjectRow): ConflictError => new ConflictError(`project is ${r.status}; user erasure needs an ACTIVE project`);
+        // fast refusal while a create/pause holds the lock; the authoritative check is repeated under the lock on a fresh row
+        const early = await p.require(ref);
+        if (early.status !== 'ACTIVE') throw notActive(early);
+        return p.locked(ref, async () => {
+          const row = await p.require(ref);
+          if (row.status !== 'ACTIVE') throw notActive(row);
+          return eraseUser({ cfg, db: p.deps.db, storage: p.deps.storage }, row, registry.secretsOf(row), userId);
+        });
       });
     },
     { prefix: '/api' },

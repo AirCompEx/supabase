@@ -26,9 +26,15 @@ function setup() {
   const sql: string[] = [];
   const removed: string[] = [];
   const row = { ref, name: 'n', status: 'DELETING', realtime: 'off', storage: 'shared', functions: 'off', pooler: 'off', secrets: Buffer.alloc(0) };
+  const moves: string[] = [];
   const deps = {
     cfg,
-    registry: { get: async () => row, secretsOf: () => secrets, remove: async (r: string) => void removed.push(r) },
+    registry: {
+      get: async () => row,
+      secretsOf: () => secrets,
+      remove: async (r: string) => void removed.push(r),
+      setStatusIf: async (_r: string, from: string, to: string) => (moves.push(`${from}->${to}`), true),
+    },
     caddy: { removeRoute: async () => undefined },
     docker: { remove: async () => undefined },
     functionsStore: { removeProject: async () => undefined },
@@ -37,7 +43,7 @@ function setup() {
     pooler: { available: async () => false },
     db: { admin: { query: async (s: string) => (sql.push(s), { rows: [], rowCount: 0 }) } },
   };
-  return { p: new Provisioner(deps as never), sql, removed };
+  return { p: new Provisioner(deps as never), sql, removed, moves };
 }
 
 beforeEach(() => {
@@ -75,6 +81,88 @@ describe('data rights: an indeterminate Storage tenant lookup never lets teardow
     expect(order).toEqual(['GET 5000 /bucket', 'POST 5000 /bucket/docs/empty', 'DELETE 5000 /bucket/docs', `DELETE 5001 /tenants/${ref}`]);
     expect(t.sql.some((s) => /DROP DATABASE/.test(s))).toBe(true);
     expect(t.removed).toEqual([ref]);
+  });
+
+  // B2: the route and the Storage tenant are live while a create runs, so its rollback purges objects too; but a failed create must
+  // not stay half-built because Storage cannot be asked
+  describe('rollback of a failed create purges Storage objects, best effort', () => {
+    const failCreate = (t: ReturnType<typeof setup>) => {
+      vi.spyOn(t.p, 'ensureRuntime').mockRejectedValue(new Error('boom'));
+      return t.p.runCreate(ref);
+    };
+
+    it('tenant exists: buckets are emptied and deleted, then the tenant, then the database; the row ends FAILED', async () => {
+      vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      answer = (m, p) => {
+        if (m === 'GET' && p === `/tenants/${ref}`) return json(200, { id: ref });
+        if (m === 'GET' && p === '/status') return json(200, {});
+        if (m === 'GET' && p === '/bucket') return json(200, [{ id: 'docs' }]);
+        return json(200, {});
+      };
+      const t = setup();
+      await failCreate(t);
+      expect(calls.filter((c) => /bucket|DELETE \d+ \/tenants/.test(c))).toEqual(['GET 5000 /bucket', 'POST 5000 /bucket/docs/empty', 'DELETE 5000 /bucket/docs', `DELETE 5001 /tenants/${ref}`]);
+      expect(t.sql.some((s) => /DROP DATABASE/.test(s))).toBe(true);
+      expect(t.moves).toEqual(['CREATING->FAILED']);
+      vi.restoreAllMocks();
+    });
+
+    it('no tenant yet (empty 404): nothing to purge, the rest of the teardown runs', async () => {
+      vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      answer = (m, p) => (m === 'GET' && p === `/tenants/${ref}` ? { status: 404, body: '' } : json(200, {}));
+      const t = setup();
+      await failCreate(t);
+      expect(calls.some((c) => c.includes('/bucket'))).toBe(false);
+      expect(t.sql.some((s) => /DROP DATABASE/.test(s))).toBe(true);
+      expect(t.moves).toEqual(['CREATING->FAILED']);
+      vi.restoreAllMocks();
+    });
+
+    it('the purge FAILS: logged loudly, the tenant is still deleted, the database dropped, the row FAILED', async () => {
+      const err = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      answer = (m, p) => {
+        if (m === 'GET' && p === `/tenants/${ref}`) return json(200, { id: ref });
+        if (m === 'GET' && p === '/status') return json(200, {});
+        if (m === 'GET' && p === '/bucket') return json(500, { error: 'down' });
+        return json(200, {});
+      };
+      const t = setup();
+      await failCreate(t);
+      expect(err.mock.calls.some((c) => String(c[0]).includes('[LOUD]') && String(c[0]).includes('could not purge Storage objects'))).toBe(true);
+      expect(calls).toContain(`DELETE 5001 /tenants/${ref}`);
+      expect(t.sql.some((s) => /DROP DATABASE/.test(s))).toBe(true);
+      expect(t.moves).toEqual(['CREATING->FAILED']);
+      vi.restoreAllMocks();
+    });
+
+    it('the tenant LOOKUP fails: same outcome', async () => {
+      const err = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      answer = (m, p) => (m === 'GET' && p === `/tenants/${ref}` ? json(500, {}) : json(200, {}));
+      const t = setup();
+      await failCreate(t);
+      expect(err.mock.calls.some((c) => String(c[0]).includes('[LOUD]') && String(c[0]).includes('storage tenant lookup'))).toBe(true);
+      expect(calls).toContain(`DELETE 5001 /tenants/${ref}`);
+      expect(t.sql.some((s) => /DROP DATABASE/.test(s))).toBe(true);
+      expect(t.moves).toEqual(['CREATING->FAILED']);
+      vi.restoreAllMocks();
+    });
+
+    it('Storage down altogether: loud log, the teardown still finishes', async () => {
+      const err = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      answer = () => json(500, {}); // /status fails: storage.available() is false
+      const t = setup();
+      await failCreate(t);
+      expect(err.mock.calls.some((c) => String(c[0]).includes('[LOUD]'))).toBe(true);
+      expect(t.sql.some((s) => /DROP DATABASE/.test(s))).toBe(true);
+      expect(t.moves).toEqual(['CREATING->FAILED']);
+      vi.restoreAllMocks();
+    });
+
+    it('a DELETE (purgeObjects without bestEffort) still stops on the same failure', async () => {
+      answer = (m, p) => (m === 'GET' && p === `/tenants/${ref}` ? json(500, {}) : json(200, {}));
+      const t = setup();
+      await expect(t.p.runDelete(ref)).rejects.toThrow(/storage tenant lookup/);
+    });
   });
 
   it('a confirmed absence (empty 404) skips the purge and still deletes', async () => {

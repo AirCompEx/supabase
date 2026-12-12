@@ -2,9 +2,10 @@
 // Resets the dashboard password: rewrites only the DASHBOARD_PASSWORD_HASH line of .env, then recreates Caddy.
 // Random 20-char password by default; DASHBOARD_PASSWORD=<value> sets your own. --dry-run touches neither .env nor Caddy.
 import { randomBytes } from 'node:crypto';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { CADDY_IMAGE, hashPassword } from './caddy-hash.mjs';
+import { writeEnvAtomic } from './env-keys.mjs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -47,7 +48,7 @@ if (dryRun) {
   process.exit(0);
 }
 
-writeFileSync(envPath, lines.join('\n'), 'latin1');
+writeEnvAtomic(envPath, lines.join('\n'));
 
 // The hash in .env is already the new one, so the password is shown BEFORE the fallible Caddy recreate: if that fails the owner still
 // holds the only copy of the password that matches .env (running the compose command below makes it apply).

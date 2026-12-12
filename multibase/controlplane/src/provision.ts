@@ -184,7 +184,8 @@ export class Provisioner {
       else log(`${ref} create finished but the project is no longer CREATING (delete requested); leaving the status`);
     } catch (err) {
       console.error(`[provision] create ${ref} failed, rolling back: ${err instanceof Error ? err.message : String(err)}`);
-      await this.teardown(row, secrets, { purgeObjects: false }).catch((e: unknown) => console.error(`[provision] rollback of ${ref} incomplete: ${String(e)}`));
+      // the route and Storage tenant are live from ensureRuntime on, so an upload may already have happened: purge, best effort
+      await this.teardown(row, secrets, { purgeObjects: true, bestEffort: true }).catch((e: unknown) => console.error(`[provision] rollback of ${ref} incomplete: ${String(e)}`));
       await this.deps.registry.setStatusIf(ref, 'CREATING', 'FAILED');
     }
   }
@@ -479,19 +480,32 @@ export class Provisioner {
   }
 
   // Reverse of ensureRuntime. Order matters: route, containers, tenant, then DROP DATABASE (fails with sessions open), then roles.
-  async teardown(row: ProjectRow, secrets: ProjectSecrets | undefined, opts: { purgeObjects: boolean }): Promise<void> {
+  // purgeObjects: empty the project's Storage buckets first. A failed lookup or purge stops the teardown (the delete is retried) unless
+  // bestEffort is set: the rollback of a failed create must finish dismantling the project whatever Storage says, so there the failure
+  // is logged loudly and the rest of the teardown still runs (the objects, if any, are then lost with the tenant: say so in the log).
+  async teardown(row: ProjectRow, secrets: ProjectSecrets | undefined, opts: { purgeObjects: boolean; bestEffort?: boolean }): Promise<void> {
     await this.deps.caddy.removeRoute(row.ref);
     await this.deps.docker.remove(authName(row.ref));
     await this.deps.docker.remove(restName(row.ref));
     await this.deps.docker.remove(functionsName(row.ref));
     await this.deps.functionsStore.removeProject(row.ref);
+    const purgeFailed = (what: string): void =>
+      console.error(`[provision] [LOUD] ${row.ref}: could not purge Storage objects (${what}); continuing the rollback, objects uploaded during the create may be left on the Storage volume`);
     if (row.storage !== 'off' && (await this.deps.storage.available())) {
       // hasTenant throws on an indeterminate answer (a 5xx, a proxy page): the teardown stops here, the project stays DELETING and the
       // delete is retried, instead of treating "could not ask" as "no tenant" and dropping the database under the object files
-      if (opts.purgeObjects && secrets && (await this.deps.storage.hasTenant(row.ref))) await this.deps.storage.purgeObjects(row.ref, secrets.service_role_key);
+      if (opts.purgeObjects && secrets) {
+        try {
+          if (await this.deps.storage.hasTenant(row.ref)) await this.deps.storage.purgeObjects(row.ref, secrets.service_role_key);
+        } catch (e) {
+          if (!opts.bestEffort) throw e;
+          purgeFailed(e instanceof Error ? e.message : String(e));
+        }
+      }
       await this.deps.storage.deleteTenant(row.ref);
     } else if (row.storage !== 'off' && opts.purgeObjects) {
-      throw new Error('storage service unavailable; cannot purge objects, will retry');
+      if (!opts.bestEffort) throw new Error('storage service unavailable; cannot purge objects, will retry');
+      purgeFailed('storage service unavailable');
     }
     if (row.realtime !== 'off' && (await this.deps.realtime.available())) await this.deps.realtime.deleteTenant(row.ref);
     if (row.pooler !== 'off' && (await this.deps.pooler.available())) await this.deps.pooler.deleteTenant(row.ref);
@@ -515,15 +529,19 @@ export class Provisioner {
   }
 
   // Resources with no registry row (spec 5.3 reconcile): nothing to purge objects with, the registry is gone.
-  async removeOrphan(ref: string): Promise<void> {
+  // The runtime (route, containers, pooler and Realtime tenants: all rebuilt from a registry row) always goes. The DATA (functions
+  // source, Storage tenant, database and roles) goes only with purgeData: an orphan can be a live project that a restored, older
+  // registry does not know, and its data is then the only copy (reconcile passes purgeData = MULTIBASE_RECONCILE_PRUNE=1).
+  async removeOrphan(ref: string, opts: { purgeData: boolean }): Promise<void> {
     await this.deps.caddy.removeRoute(ref);
     await this.deps.docker.remove(authName(ref));
     await this.deps.docker.remove(restName(ref));
     await this.deps.docker.remove(functionsName(ref));
-    await this.deps.functionsStore.removeProject(ref);
-    if (await this.deps.storage.available()) await this.deps.storage.deleteTenant(ref);
     if (this.deps.cfg.realtimeEnabled && (await this.deps.realtime.available())) await this.deps.realtime.deleteTenant(ref);
     if (await this.deps.pooler.available()) await this.deps.pooler.deleteTenant(ref);
+    if (!opts.purgeData) return;
+    await this.deps.functionsStore.removeProject(ref);
+    if (await this.deps.storage.available()) await this.deps.storage.deleteTenant(ref);
     await this.dropDatabaseAndRoles(ref);
   }
 }

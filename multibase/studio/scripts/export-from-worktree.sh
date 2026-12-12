@@ -38,6 +38,9 @@ git diff --no-color -- \
   apps/studio/routes/api/ai/sql/generate-v4.ts \
   apps/studio/routes/api/mcp/index.ts > "$patches/0004-multibase-typegen-ai-mcp.patch"
 
+# Invite / magic link / OTP / recover: target the selected project (its URL + service key, through the gateway) instead of SUPABASE_URL / SUPABASE_SERVICE_KEY
+git diff --no-color -- apps/studio/lib/api/self-hosted/auth-senders.ts > "$patches/0005-multibase-auth-senders.patch"
+
 # new files (overlay): everything untracked
 git ls-files --others --exclude-standard | while IFS= read -r f; do
   mkdir -p "$overlay/$(dirname "$f")"

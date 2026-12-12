@@ -48,6 +48,10 @@ function summarize(name, rs, okStatuses = [200]) {
 }
 
 const refs = [];
+// the sampler starts inside the try below; the finally stops and awaits it on every path (a throw, not only success)
+const samples = [];
+let sampling = false;
+let sampler;
 try {
   for (const name of ['load-1', 'load-2']) {
     const r = api('POST', '/api/projects', { name, realtime: false, storage: true, functions: false });
@@ -64,9 +68,8 @@ try {
   await sleep(1500);
 
   // connection sampler
-  const samples = [];
-  let sampling = true;
-  const sampler = (async () => {
+  sampling = true;
+  sampler = (async () => {
     while (sampling) {
       try { samples.push(psql('postgres', "select coalesce(string_agg(f || '=' || n, ','), '') || ',total=' || sum(n) from (select regexp_replace(usename, '_[a-z]{10}$', '') as f, count(*) as n from pg_stat_activity where backend_type='client backend' group by 1) x")); } catch { /* sampling is best effort */ }
       await sleep(250);
@@ -96,7 +99,7 @@ try {
   const login2 = await pool(30, 30, (i) => fetch(`${host(L1)}/auth/v1/token?grant_type=password`, { method: 'POST', headers: { 'content-type': 'application/json', apikey: L1.anon }, body: JSON.stringify(users[i]) }).then(async (r) => { await r.arrayBuffer(); return r; }));
   rows.push(summarize('login burst again (warm)', login2));
   sampling = false;
-  await sampler;
+  await sampler; // stopped before the samples are read below; the finally repeats this harmlessly
   if (process.argv.includes('--logs')) {
     const l = docker(['logs', '--tail', '400', `auth-${L1.ref}`]);
     const errs = (l.out + l.err).split('\n').filter((x) => /"level":"(error|fatal)"|"status":(500|4\d\d)/.test(x)).map((x) => x.replace(/"remote_addr":"[^"]*",?/, '').slice(0, 260));
@@ -112,5 +115,7 @@ try {
   for (const r of rows) console.log(r);
   console.log(`\nPostgres client connections: idle before ${idle}, peak during ${peak.total} (${Object.entries(peak).filter(([k]) => k !== 'total').map(([k, v]) => `${k} ${v}`).join(', ')}), settled after ${settled}; max_connections ${maxConn}`);
 } finally {
+  sampling = false;
+  await sampler;
   for (const ref of refs) { try { api('DELETE', `/api/projects/${ref}`); } catch { /* best effort */ } }
 }

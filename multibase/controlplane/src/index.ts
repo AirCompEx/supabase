@@ -8,7 +8,7 @@ import { runAuditPurge } from './erasure.js';
 import { HealthChecker } from './health.js';
 import { sleep } from './http.js';
 import { Provisioner } from './provision.js';
-import { reconcile, recoverStuck, repairRoutes } from './reconcile.js';
+import { reconcile, reconcileUntilDone, recoverStuck, repairRoutes } from './reconcile.js';
 import { PoolerAdmin } from './pooler.js';
 import { RealtimeAdmin } from './realtime.js';
 import { Registry } from './registry.js';
@@ -48,11 +48,8 @@ async function main(): Promise<void> {
   process.on('SIGINT', shutdown);
 
   for (let i = 0; i < 60 && !(await caddy.ready()); i++) await sleep(1000);
-  try {
-    await reconcile(provisioner);
-  } catch (err) {
-    console.error(`[reconcile] failed: ${err instanceof Error ? err.stack : String(err)}`);
-  }
+  // the full reconcile is retried (5 s, 15 s, 60 s, then every 60 s) until one run succeeds; it never holds up the server or the timers below
+  void reconcileUntilDone(() => reconcile(provisioner));
 
   // every 3 s: a recreated Caddy has no admin-pushed routes, so they are put back within seconds (logged once per distinct error)
   let lastRouteError = '';

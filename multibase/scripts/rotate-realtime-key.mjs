@@ -6,14 +6,16 @@
 //      (compose recreates a container only when its config changed)
 //   3. asks the control plane to re-register every realtime='shared' project's tenant, which re-encrypts the stored settings
 // Safe to run twice: step 1 is a no-op once the key exists, step 3 replaces tenants from the registry's own secrets each time.
+// --rotate is refused (exit 1, .env untouched) unless REALTIME_ENABLED=1 in .env: with Realtime off no tenant would be re-encrypted.
 // --rotate replaces an existing key with a fresh random one, then runs steps 2 and 3 (tenant settings are re-encrypted under it; a
 //   run interrupted after step 1 is finished by running the script again, without --rotate: the new key is then already in .env).
 // Prints no secret. --dry-run changes nothing.
 import { randomInt } from 'node:crypto';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { writeEnvAtomic } from './env-keys.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const envPath = join(root, '.env');
@@ -40,6 +42,12 @@ if (existing !== undefined && existing !== '' && existing.length !== 16) {
   fail('.env has a REALTIME_DB_ENC_KEY that is not 16 characters (Realtime needs exactly 16 bytes); not touching it.');
 }
 
+// A rotation changes the key and then re-registers every tenant under it. With Realtime off nothing re-registers, so the stored tenant
+// settings (if any) would stay encrypted under the OLD key while .env holds a new one: refuse before .env is touched.
+if (rotate && valueOf('REALTIME_ENABLED') !== '1') {
+  fail('--rotate refused: REALTIME_ENABLED is not 1 in .env, so nothing could re-register the tenants under a new key. Enable Realtime first (REALTIME_ENABLED=1 and COMPOSE_PROFILES=realtime in .env, then `docker compose up -d`), then run this again. .env was not changed.');
+}
+
 // 16 random alphanumerics = exactly 16 bytes for AES-128; same alphabet as init-env.mjs
 const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
 const fresh = Array.from({ length: 16 }, () => chars[randomInt(chars.length)]).join('');
@@ -52,10 +60,10 @@ if (!existing || rotate) {
     const idx = lines.findIndex((l) => l.startsWith('REALTIME_DB_ENC_KEY='));
     if (idx !== -1) {
       lines[idx] = `REALTIME_DB_ENC_KEY=${fresh}${lines[idx].endsWith('\r') ? '\r' : ''}`; // an empty line, or the key --rotate replaces
-      writeFileSync(envPath, lines.join('\n'), 'latin1');
+      writeEnvAtomic(envPath, lines.join('\n'));
     } else {
       const sep = text === '' || text.endsWith('\n') ? '' : '\n';
-      writeFileSync(envPath, `${text}${sep}REALTIME_DB_ENC_KEY=${fresh}\n`, 'latin1');
+      writeEnvAtomic(envPath, `${text}${sep}REALTIME_DB_ENC_KEY=${fresh}\n`);
     }
     console.log(`${existing ? 'replaced' : 'appended'} REALTIME_DB_ENC_KEY in .env`);
   }

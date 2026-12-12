@@ -49,7 +49,7 @@ export class Docker {
       socketPath: this.socketPath,
       method: 'POST',
       path: `/images/create?fromImage=${encodeURIComponent(repo)}&tag=${encodeURIComponent(tag)}`,
-      timeoutMs: 600_000,
+      timeoutMs: 1_800_000, // a wall-clock limit for the whole pull (httpCall), not an inactivity one
     });
     if (res.status !== 200 || res.body.includes('"errorDetail"')) throw new Error(`pulling ${image} failed: ${res.body.slice(0, 200)}`);
   }

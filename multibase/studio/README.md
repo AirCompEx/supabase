@@ -6,7 +6,7 @@ Spec: `docs/superpowers/specs/2026-12-11-multibase-design.md` section 6.
 | What | Where |
 |---|---|
 | Pinned upstream | `UPSTREAM_SHA` = `9778232496f9f96133d56b914eaa6ce0616fe955` (supabase/supabase, 2026-12-11; Studio is TanStack Start + Vite + Nitro) |
-| Patches to upstream files | `patches/0001..0004` (`git apply`) |
+| Patches to upstream files | `patches/0001..0005` (`git apply`, in file-name order by the Dockerfile) |
 | New files (no merge conflicts) | `overlay/` (copied over the tree) |
 | Image | `Dockerfile` (fetches the pinned commit, applies both, then builds with upstream's own stages) |
 | Compose + Caddy | merged into `../compose.yaml` (`meta`, `studio`) and `../caddy/Caddyfile`; `compose.studio.yaml` is the historical snippet |
@@ -22,6 +22,7 @@ Studio switches to multi-project mode when `CONTROLPLANE_URL` is set (without it
 - `createApiHandlers` (patch 0001) loads the project and its keys from the control plane for any route with a `$ref` param, and runs the handler inside an `AsyncLocalStorage` context. An unknown ref answers 404.
 - pg-meta: `executeQuery` asks the control plane for the project's `dash_<ref>` connection string on every call, encrypts it with `PG_META_CRYPTO_KEY` and sends it in `x-connection-encrypted`. One shared meta serves all projects. Studio never stores the credential.
 - Auth users, Storage, `api/rest`, `api/graphql`: use the project's service key and reach the project through the gateway (`MULTIBASE_GATEWAY_URL`, Caddy) with `Host: <ref>.<domain>` (node:http, because `fetch` ignores a Host header).
+- Invite user, send magic link, send OTP and send password recovery (`auth-senders.ts`, patch 0005) call the selected project's GoTrue the same way, with its service key (server side only). Upstream sent them to `SUPABASE_URL` with `SUPABASE_SERVICE_KEY`, which a multi-project stack does not set. GoTrue still needs SMTP (or SMS) configured in the project to deliver anything.
 - Project list/detail/settings/databases/postgrest config answer from the control plane (patch 0002); the control plane lifecycle maps to Studio's statuses (`ACTIVE` to `ACTIVE_HEALTHY`, `PAUSED` to `INACTIVE`, creating/resuming to `COMING_UP`, `FAILED` to `INIT_FAILED`).
 - New pages (overlay): `/projects` (search, sort, grid/list, status, services), `/projects/new` (name + Realtime / Storage / Edge Functions toggles), and the project home (API URL + Copy, status, service-health popover, pause/resume/delete). `/` and the logo go to `/projects` (patch 0003).
 - New API routes (overlay): `/api/multibase/projects[/<ref>[/health|pause|resume]]`. State-changing routes refuse cross-site requests (`Sec-Fetch-Site` / `Origin`), validate with the same zod schema the form uses, and rely on the gateway's basic auth, since Studio has no login.
