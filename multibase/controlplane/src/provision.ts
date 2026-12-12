@@ -354,7 +354,7 @@ export class Provisioner {
     ];
     await this.deps.db.asAdmin(database, async (c) => {
       // Studio's reads, per database (db/hardening.sql took pg_read_all_data away from postgres: it reached pg_authid cluster-wide)
-      const present = (await c.query<{ nspname: string }>('SELECT nspname FROM pg_namespace WHERE nspname = ANY($1)', [[...STUDIO_SCHEMAS]])).rows.map((r) => r.nspname);
+      const present = (await c.query<{ nspname: string }>('SELECT nspname FROM pg_catalog.pg_namespace WHERE nspname = ANY($1)', [[...STUDIO_SCHEMAS]])).rows.map((r) => r.nspname);
       const flags = { storage: row.storage !== 'off', realtime: row.realtime !== 'off', functions: row.functions !== 'off', pooler: row.pooler !== 'off' };
       for (const stmt of dashReadStatements(ref, flags, present)) await c.query(stmt);
       for (const { role, readers } of creators) {
@@ -492,14 +492,22 @@ export class Provisioner {
   // purgeObjects: empty the project's Storage buckets first. A failed lookup or purge stops the teardown (the delete is retried) unless
   // bestEffort is set: the rollback of a failed create must finish dismantling the project whatever Storage says, so there the failure
   // is logged loudly and the rest of the teardown still runs (the objects, if any, are then lost with the tenant: say so in the log).
+  // Except when a DELETE was accepted while the rollback ran: its queued teardown is fail-closed, so the tenant and database are left to it.
   async teardown(row: ProjectRow, secrets: ProjectSecrets | undefined, opts: { purgeObjects: boolean; bestEffort?: boolean }): Promise<void> {
     await this.deps.caddy.removeRoute(row.ref);
     await this.deps.docker.remove(authName(row.ref));
     await this.deps.docker.remove(restName(row.ref));
     await this.deps.docker.remove(functionsName(row.ref));
     await this.deps.functionsStore.removeProject(row.ref);
-    const purgeFailed = (what: string): void =>
+    // true: stop the rollback here
+    const purgeFailed = async (what: string): Promise<boolean> => {
+      if ((await this.deps.registry.get(row.ref))?.status === 'DELETING') {
+        log(`${row.ref}: could not purge Storage objects (${what}) and a delete was requested; stopping the rollback, the queued delete tears it down`);
+        return true;
+      }
       console.error(`[provision] [LOUD] ${row.ref}: could not purge Storage objects (${what}); continuing the rollback, objects uploaded during the create may be left on the Storage volume`);
+      return false;
+    };
     if (row.storage !== 'off' && (await this.deps.storage.available())) {
       // hasTenant throws on an indeterminate answer (a 5xx, a proxy page): the teardown stops here, the project stays DELETING and the
       // delete is retried, instead of treating "could not ask" as "no tenant" and dropping the database under the object files
@@ -508,13 +516,13 @@ export class Provisioner {
           if (await this.deps.storage.hasTenant(row.ref)) await this.deps.storage.purgeObjects(row.ref, secrets.service_role_key);
         } catch (e) {
           if (!opts.bestEffort) throw e;
-          purgeFailed(e instanceof Error ? e.message : String(e));
+          if (await purgeFailed(e instanceof Error ? e.message : String(e))) return;
         }
       }
       await this.deps.storage.deleteTenant(row.ref);
     } else if (row.storage !== 'off' && opts.purgeObjects) {
       if (!opts.bestEffort) throw new Error('storage service unavailable; cannot purge objects, will retry');
-      purgeFailed('storage service unavailable');
+      if (await purgeFailed('storage service unavailable')) return;
     }
     if (row.realtime !== 'off' && (await this.deps.realtime.available())) await this.deps.realtime.deleteTenant(row.ref);
     if (row.pooler !== 'off' && (await this.deps.pooler.available())) await this.deps.pooler.deleteTenant(row.ref);

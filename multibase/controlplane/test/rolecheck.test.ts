@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
-import { POSTGRES_MEMBERSHIP_ALLOWLIST, unexpectedPostgresMemberships, warnOnPostgresMemberships } from '../src/rolecheck.js';
+import { newProjectSecrets } from '../src/crypto.js';
+import { POSTGRES_MEMBERSHIP_ALLOWLIST, PROJECT_PARENT_ROLES, unexpectedPostgresMemberships, unexpectedRolePowers, warnOnPostgresMemberships, warnOnReachableRolePowers } from '../src/rolecheck.js';
+import { projectRoles } from '../src/roles.js';
 import { readSqlStatements } from '../src/sql.js';
 
 const stock = POSTGRES_MEMBERSHIP_ALLOWLIST.map((role) => ({ role, admin: false }));
@@ -54,5 +56,55 @@ describe('postgres membership self-check', () => {
     const db = { admin: { query: async () => { throw new Error('connection reset'); } } } as never;
     await expect(warnOnPostgresMemberships(db, log)).resolves.toEqual([]);
     expect(log.mock.calls[0]![0]).toMatch(/could not verify.*connection reset/);
+  });
+});
+
+describe('cluster-wide powers reachable from a project role', () => {
+  const row = (from: string, role: string, power: Partial<Record<'superuser' | 'createrole' | 'createdb' | 'replication', boolean>>) => ({ from, role, superuser: false, createrole: false, createdb: false, replication: false, ...power });
+  const a = 'aaaaaaaaaa';
+  const b = 'bbbbbbbbbb';
+
+  it('hardening.sql takes CREATEROLE (and createdb, replication) from the auth and storage admin roles', () => {
+    const stmts = readSqlStatements(new URL('../../db/hardening.sql', import.meta.url));
+    for (const r of ['supabase_auth_admin', 'supabase_storage_admin']) expect(stmts).toContain(`ALTER ROLE ${r} NOCREATEDB NOCREATEROLE NOREPLICATION`);
+  });
+
+  it('reports each of the four powers, naming the role and who reaches it', () => {
+    expect(
+      unexpectedRolePowers([
+        row(`auth_${a}`, 'supabase_auth_admin', { createrole: true }),
+        row(`auth_${b}`, 'supabase_auth_admin', { createrole: true }),
+        row(`dash_${a}`, 'dashboard_user', { createrole: true, createdb: true, replication: true }),
+        row(`fn_${a}`, 'supabase_admin', { superuser: true }),
+      ]),
+    ).toEqual([
+      `supabase_auth_admin (createrole) reachable from auth_${a}, auth_${b}`,
+      `dashboard_user (createrole, createdb, replication) reachable from dash_${a}`,
+      `supabase_admin (superuser) reachable from fn_${a}`,
+    ]);
+  });
+
+  it('accepts exactly rt_<ref> own REPLICATION: not another project reaching it, not another power on it, not another role', () => {
+    expect(unexpectedRolePowers([row(`rt_${a}`, `rt_${a}`, { replication: true })])).toEqual([]);
+    expect(unexpectedRolePowers([row(`rt_${b}`, `rt_${a}`, { replication: true })])).toEqual([`rt_${a} (replication) reachable from rt_${b}`]);
+    expect(unexpectedRolePowers([row(`rt_${a}`, `rt_${a}`, { replication: true, createdb: true })])).toEqual([`rt_${a} (createdb) reachable from rt_${a}`]);
+    expect(unexpectedRolePowers([row(`stor_${a}`, `stor_${a}`, { replication: true })])).toHaveLength(1);
+  });
+
+  it('walks every stock parent of the project roles, so an empty cluster is checked too', () => {
+    const parents = projectRoles(a, newProjectSecrets(), { storage: true, realtime: true, functions: true, pooler: true }).map((r) => r.parent);
+    expect([...PROJECT_PARENT_ROLES].sort()).toEqual([...new Set(parents)].sort());
+  });
+
+  it('logs a SECURITY WARNING for a finding or a failed query, is silent when clean, and never throws', async () => {
+    const log = vi.fn();
+    const found = [row(`stor_${a}`, 'supabase_storage_admin', { createrole: true })];
+    await warnOnReachableRolePowers({ admin: { query: async () => ({ rows: found }) } } as never, log);
+    expect(log.mock.calls[0]![0]).toMatch(/^\[SECURITY WARNING\].*supabase_storage_admin \(createrole\)/);
+    log.mockClear();
+    await warnOnReachableRolePowers({ admin: { query: async () => ({ rows: [] }) } } as never, log);
+    expect(log).not.toHaveBeenCalled();
+    await expect(warnOnReachableRolePowers({ admin: { query: async () => { throw new Error('gone'); } } } as never, log)).resolves.toEqual([]);
+    expect(log.mock.calls[0]![0]).toMatch(/could not verify.*gone/);
   });
 });

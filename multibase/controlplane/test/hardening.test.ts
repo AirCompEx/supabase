@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { activeRoute } from '../src/caddy.js';
 import { loadConfig } from '../src/config.js';
 import { newProjectSecrets } from '../src/crypto.js';
-import { auditPurgeRefs, purgeAuditLogs, runAuditPurge } from '../src/erasure.js';
+import { runAuditPurge } from '../src/erasure.js';
 import { FunctionsStore } from '../src/functions.js';
 import { Provisioner } from '../src/provision.js';
 import { reconcile, recoverStuck } from '../src/reconcile.js';
@@ -436,37 +436,18 @@ describe('F2: a failed pause or resume settles in a stable status', () => {
 });
 
 describe('F3: audit-log purge covers every project whose database exists', () => {
-  const rowsOf = (...s: Status[]) => s.map((status, i) => ({ ref: `ref${i}`, status }) as unknown as ProjectRow);
-
-  it('selects every status: a FAILED create whose rollback failed (or CREATING / DELETING) can still own app_<ref>', () => {
-    const rows = rowsOf('ACTIVE', 'PAUSED', 'PAUSING', 'RESUMING', 'CREATING', 'DELETING', 'FAILED');
-    expect(auditPurgeRefs(rows)).toEqual(['ref0', 'ref1', 'ref2', 'ref3', 'ref4', 'ref5', 'ref6']);
-  });
-
-  it('runAuditPurge deletes in the database of an ACTIVE, a PAUSED and a FAILED project, and of one being deleted', async () => {
+  it('runAuditPurge reaches the database of an ACTIVE, a PAUSED and a FAILED project, and of one being deleted', async () => {
     const touched: string[] = [];
     const db = {
-      asAdmin: async (database: string, fn: (c: { query: (s: string) => Promise<unknown> }) => Promise<unknown>) => {
-        touched.push(database);
-        return fn({ query: async (s: string) => void expect(s).toContain('audit_log_entries') });
-      },
+      admin: { query: async () => ({ rows: [], rowCount: 1 }) },
+      withClient: async (_u: string, _p: string, database: string) => void touched.push(database),
     };
-    const registry = { list: async () => [{ ref: 'aaaaaaaaaa', status: 'ACTIVE' }, { ref: 'bbbbbbbbbb', status: 'PAUSED' }, { ref: 'cccccccccc', status: 'DELETING' }, { ref: 'dddddddddd', status: 'FAILED' }] };
+    const registry = {
+      secretsOf: () => secrets,
+      list: async () => [{ ref: 'aaaaaaaaaa', status: 'ACTIVE' }, { ref: 'bbbbbbbbbb', status: 'PAUSED' }, { ref: 'cccccccccc', status: 'DELETING' }, { ref: 'dddddddddd', status: 'FAILED' }],
+    };
     await runAuditPurge(registry as never, db as never);
     expect(touched).toEqual(['app_aaaaaaaaaa', 'app_bbbbbbbbbb', 'app_cccccccccc', 'app_dddddddddd']);
-  });
-
-  it('one failing project does not stop the others', async () => {
-    vi.spyOn(console, 'error').mockImplementation(() => undefined);
-    const seen: string[] = [];
-    const db = {
-      asAdmin: async (database: string) => {
-        seen.push(database);
-        if (database === 'app_aaaaaaaaaa') throw new Error('no table');
-      },
-    };
-    await purgeAuditLogs(db as never, ['aaaaaaaaaa', 'bbbbbbbbbb']);
-    expect(seen).toEqual(['app_aaaaaaaaaa', 'app_bbbbbbbbbb']);
   });
 });
 

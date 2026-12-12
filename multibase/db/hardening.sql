@@ -8,6 +8,10 @@ ALTER ROLE postgres NOLOGIN;
 ALTER ROLE supabase_etl_admin NOLOGIN;
 ALTER ROLE supabase_read_only_user NOLOGIN;
 ALTER ROLE supabase_replication_admin NOLOGIN;
+-- auth_<ref> and stor_<ref> are members of these two and can SET ROLE to them. The stock CREATEROLE then let a project owner (through a
+-- trigger GoTrue fires) create cluster-wide login roles that outlive the project. GoTrue and Storage migrate without it (test-e2e).
+ALTER ROLE supabase_auth_admin NOCREATEDB NOCREATEROLE NOREPLICATION;
+ALTER ROLE supabase_storage_admin NOCREATEDB NOCREATEROLE NOREPLICATION;
 -- Every project's dash_<ref> is a member of `postgres` (Studio's SQL editor can SET ROLE postgres). The stock role carries
 -- cluster-wide powers a project owner must not have over the other projects: pg_signal_backend (pg_terminate_backend on other
 -- projects' non-superuser sessions) and CREATEROLE / CREATEDB / REPLICATION (roles and databases that outlive the project's deletion).

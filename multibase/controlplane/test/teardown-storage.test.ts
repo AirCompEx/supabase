@@ -159,6 +159,27 @@ describe('data rights: an indeterminate Storage tenant lookup never lets teardow
       vi.restoreAllMocks();
     });
 
+    // the DELETE arrives after runCreate re-read the status, while the rollback is already purging
+    it.each([
+      ['the purge fails', '/bucket'],
+      ['the tenant lookup fails', `/tenants/${ref}`],
+      ['Storage is unavailable', '/status'],
+    ])('a DELETE accepted during the rollback and %s: the tenant and database are left to the queued delete', async (_what, failing) => {
+      vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      const t = setup();
+      answer = (m, p) => {
+        if (m === 'GET' && p === failing) {
+          t.row.status = 'DELETING';
+          return json(500, {});
+        }
+        return m === 'GET' && p === `/tenants/${ref}` ? json(200, { id: ref }) : json(200, {});
+      };
+      await failCreate(t);
+      expect(calls.some((c) => c.startsWith('DELETE'))).toBe(false);
+      expect(t.sql.some((s) => /DROP DATABASE/.test(s))).toBe(false);
+      vi.restoreAllMocks();
+    });
+
     it('a DELETE (purgeObjects without bestEffort) still stops on the same failure', async () => {
       answer = (m, p) => (m === 'GET' && p === `/tenants/${ref}` ? json(500, {}) : json(200, {}));
       const t = setup();

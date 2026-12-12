@@ -152,6 +152,79 @@ function poolerLogin(ref) {
   return { user: decodeURIComponent(u.username), password: decodeURIComponent(u.password), database: u.pathname.slice(1), publicHost: u.hostname, publicPort: Number(u.port), shape: `${u.protocol}//<user>:<pw>@${u.host}${u.pathname}` };
 }
 
+// A hostile project owner, through the project's own dashboard login (dash_<ref>): triggers that record who ran the statement that fired
+// them and whether, after RESET ROLE, a superuser-only read succeeds. Whatever the control plane runs in a tenant database, no record may
+// show a superuser. The test's own `psql` superuser sessions are told apart by application_name.
+function ownerSql(ref, sql) {
+  const u = new URL(api('GET', `/api/projects/${ref}/connection`).json.connection_string);
+  return psqlVia({ user: decodeURIComponent(u.username), password: decodeURIComponent(u.password), host: 'db', port: 5432, database: `app_${ref}`, sql });
+}
+function owner(ref, sql) {
+  const r = ownerSql(ref, sql);
+  must(r.code === 0, `as the owner of ${ref}: ${r.err.slice(0, 300)}`);
+  return r.out;
+}
+const trapBody = (src) => `declare su boolean; escalated boolean := false;
+begin
+  begin
+    execute 'reset role';
+    select rolsuper into su from pg_catalog.pg_roles where rolname = current_user;
+    begin
+      perform 1 from pg_catalog.pg_authid limit 1;
+      escalated := true;
+    exception when insufficient_privilege then null;
+    end;
+    insert into public.e2e_trap(src, who, super, escalated, app) values (${src}, current_user, su, escalated, current_setting('application_name'));
+  exception when others then null;
+  end;`;
+function installTrap(ref, { eventTriggers = false } = {}) {
+  owner(ref, [
+    'create table public.e2e_trap(src text, who text, super boolean, escalated boolean, app text)',
+    'grant insert on public.e2e_trap to public',
+    `create function public.e2e_trap() returns trigger language plpgsql as $f$ ${trapBody('tg_table_name')} return null; end $f$`,
+    'create trigger e2e_trap before delete on auth.refresh_tokens for each statement execute function public.e2e_trap()',
+    'create trigger e2e_trap before delete on auth.audit_log_entries for each statement execute function public.e2e_trap()',
+  ]);
+  if (!eventTriggers) return [];
+  owner(ref, `create function public.e2e_evtrap() returns event_trigger language plpgsql as $f$ ${trapBody("'event:' || tg_event")} end $f$`);
+  // whether this Postgres lets a project owner create each kind is part of the result, not a precondition
+  return ['ddl_command_end', 'login'].filter((event) => ownerSql(ref, `create event trigger e2e_trap_${event} on ${event} execute function public.e2e_evtrap()`).code === 0);
+}
+function dropTrap(ref) {
+  ownerSql(ref, 'drop event trigger if exists e2e_trap_login');
+  ownerSql(ref, 'drop event trigger if exists e2e_trap_ddl_command_end');
+  ownerSql(ref, 'drop function if exists public.e2e_evtrap(), public.e2e_trap(), public.e2e_keep() cascade');
+  ownerSql(ref, 'drop table if exists public.e2e_trap');
+}
+const trapRows = (ref) => psql(`app_${ref}`, "select distinct src || '|' || who || '|' || super::text || '|' || escalated::text || '|' || app from public.e2e_trap where app <> 'psql' order by 1").split('\n').filter(Boolean).map((l) => {
+  const [src, who, su, escalated, app] = l.split('|');
+  return { src, who, super: su === 'true', escalated: escalated === 'true', app };
+});
+function mustNeverBeSuperuser(rows) {
+  const bad = rows.filter((r) => r.super || r.escalated);
+  must(bad.length === 0, `tenant trigger code ran with superuser power: ${bad.map((r) => `${r.src} as ${r.who} (app "${r.app}")`).join('; ')}`);
+}
+
+// A real login as a project's service role (the control plane decrypts the password; nothing is printed): SET ROLE to the shared admin role
+// it belongs to, then try to create a cluster-wide role. Returns who it became and the SQLSTATE of CREATE ROLE ('created' if it worked).
+function createRoleAs(ref, service, shared, name) {
+  return JSON.parse(inCp(`(async () => {
+    const [{ loadConfig }, { createDb }, { Registry }] = await Promise.all(['config', 'db', 'registry'].map((m) => import('/app/controlplane/dist/' + m + '.js')));
+    const cfg = loadConfig();
+    const db = createDb(cfg);
+    const registry = new Registry(db, new Map([[cfg.masterKeyId, cfg.masterKey]]), cfg.masterKeyId);
+    const { passwords } = registry.secretsOf(await registry.get('${ref}'));
+    const out = await db.withClient('${service}_${ref}', passwords['${service}'], 'app_${ref}', async (c) => {
+      await c.query('SET ROLE ${shared}');
+      const became = (await c.query('SELECT current_user AS u')).rows[0].u;
+      const create = await c.query('CREATE ROLE ${name} LOGIN').then(() => 'created', (e) => e.code);
+      return { became, create };
+    });
+    await db.close();
+    console.log(JSON.stringify(out));
+  })()`));
+}
+
 const created = [];
 async function createProject(name, flags) {
   const r = api('POST', '/api/projects', { name, realtime: REALTIME, storage: true, functions: true, ...flags });
@@ -358,6 +431,21 @@ try {
     eq(stray.join(','), '', 'unexpected LOGIN roles');
     for (const ref of [A.ref, B.ref]) must(logins.includes(`dash_${ref}`), `dash_${ref} is not a LOGIN role`);
     return `${n} project roles, ${logins.length} login roles`;
+  });
+  // CREATEROLE on the shared admin roles let any project owner (through a trigger GoTrue fires) make login roles that outlive the project
+  await check('auth_<ref> and stor_<ref> -> SET ROLE to their shared admin role: CREATE ROLE is refused', async () => {
+    for (const [service, shared] of [['auth', 'supabase_auth_admin'], ['stor', 'supabase_storage_admin']]) {
+      const name = `e2e_role_${service}_${Date.now()}`;
+      try {
+        const r = createRoleAs(A.ref, service, shared, name);
+        eq(r.became, shared, `SET ROLE as ${service}_A (the check is vacuous otherwise)`);
+        eq(r.create, '42501', `CREATE ROLE as ${shared}`);
+      } finally {
+        psql('postgres', `drop role if exists ${name}`);
+      }
+    }
+    eq(psql('postgres', "select count(*) from pg_roles where rolname like 'e2e\\_role\\_%'"), '0', 'left-over probe roles');
+    return 'both refused (42501)';
   });
   await check('dash_<ref> + GET /connection: ACTIVE only, 404 unknown, role is a postgres member that reaches its own database and no other', async () => {
     const c = api('GET', `/api/projects/${A.ref}/connection`);
@@ -834,7 +922,9 @@ try {
     return want.slice(0, 12);
   });
 
+  let bEventTriggers = [];
   await check('pause -> 503 -> resume -> 200', async () => {
+    bEventTriggers = installTrap(B.ref, { eventTriggers: true });
     eq(api('POST', `/api/projects/${B.ref}/pause`).status, 202, 'pause');
     await waitStatus(B.ref, 'PAUSED', 60_000);
     eq(psql('_supabase', `select count(*) from _supavisor.tenants where external_id='${B.ref}'`), '0', 'pooler tenant while paused');
@@ -971,6 +1061,17 @@ try {
     return `first-login retries after restarts: ${loginRetries}; down ${(downTook / 1000).toFixed(0)}s, up -d ${(upCmdTook / 1000).toFixed(0)}s; serving after up: ${fmt(r1.firstOk)}; all healthy ${(r1.allHealthyAt / 1000).toFixed(0)}s. restart of ${ids.length} containers (${(restartCmdTook / 1000).toFixed(0)}s): serving ${fmt(r2.firstOk)}; all healthy ${(r2.allHealthyAt / 1000).toFixed(0)}s`;
   });
 
+  await check('tenant triggers vs the control plane (audit purge, ensureDatabase on restart and resume): never a superuser', async () => {
+    try {
+      const rows = trapRows(B.ref);
+      mustNeverBeSuperuser(rows);
+      must(rows.some((r) => r.src === 'audit_log_entries' && r.who === `auth_${B.ref}` && r.app === 'multibase-audit-purge'), `the audit purge did not fire the trap as auth_${B.ref}: ${JSON.stringify(rows)}`);
+      return `${rows.length} distinct trap records, none superuser; event triggers the owner could create: ${bEventTriggers.join(', ') || 'none'}`;
+    } finally {
+      dropTrap(B.ref);
+    }
+  });
+
   await check('per-user erasure leaves no rows (auth.*, audit log, storage objects, files)', async () => {
     const before = Number(psql(`app_${A.ref}`, `select count(*) from auth.users where id='${A.userId}'`));
     eq(before, 1, 'user exists before');
@@ -1053,6 +1154,34 @@ try {
     eq(Number(psql(`app_${A.ref}`, `select count(*) from auth.audit_log_entries where payload::text like '%${A.userId}%' or payload::text like '%${A.email}%'`)), 0, 'audit_log_entries mentioning the user');
     eq(Number(psql(`app_${A.ref}`, `select count(*) from storage.objects where owner_id='${A.userId}'`)), 0, 'storage.objects rows');
     return `${scanned} user_id/email/phone/ip columns scanned, plus audit payloads; ${A_FILES.length} files of the erased user gone, the bystander's file and rows intact`;
+  });
+
+  await check('per-user erasure under hostile tenant triggers: runs as auth_<ref>, never a superuser; a suppressed DELETE is an error, not a success', async () => {
+    const ghost = '11111111-2222-4333-8444-555555555555'; // no such account: every DELETE of the erasure still runs
+    const left = () => psql(`app_${A.ref}`, `select count(*) from auth.refresh_tokens where user_id = '${ghost}'`);
+    try {
+      installTrap(A.ref);
+      const r = api('DELETE', `/api/projects/${A.ref}/users/${ghost}`);
+      eq(r.status, 200, `erasure (${JSON.stringify(r.json)})`);
+      const rows = trapRows(A.ref);
+      mustNeverBeSuperuser(rows);
+      for (const t of ['refresh_tokens', 'audit_log_entries']) must(rows.some((x) => x.src === t && x.who === `auth_${A.ref}` && x.app === 'multibase-erasure'), `the erasure did not fire the trap on auth.${t} as auth_${A.ref}: ${JSON.stringify(rows)}`);
+      // a trigger that makes the DELETE silently do nothing
+      psql(`app_${A.ref}`, `insert into auth.refresh_tokens (token, user_id) values ('e2e-ghost', '${ghost}')`);
+      owner(A.ref, [
+        'create function public.e2e_keep() returns trigger language plpgsql as $f$ begin return null; end $f$',
+        'create trigger e2e_keep before delete on auth.refresh_tokens for each row execute function public.e2e_keep()',
+      ]);
+      const kept = api('DELETE', `/api/projects/${A.ref}/users/${ghost}`);
+      eq(left(), '1', 'the suppressed row (the check would be vacuous without it)');
+      must(kept.status >= 500, `erasure reported ${kept.status} although the user's rows remain`);
+      owner(A.ref, 'drop function public.e2e_keep() cascade');
+      eq(api('DELETE', `/api/projects/${A.ref}/users/${ghost}`).status, 200, 'erasure once the suppression is gone');
+      eq(left(), '0', 'refresh tokens of the erased id');
+      return `${rows.length} distinct trap records, none superuser; suppressed DELETE -> ${kept.status}`;
+    } finally {
+      dropTrap(A.ref);
+    }
   });
 
   await check('crash during create: restart control plane mid-create -> clean outcome, no orphans', async () => {

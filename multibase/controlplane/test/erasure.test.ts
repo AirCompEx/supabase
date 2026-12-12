@@ -11,7 +11,7 @@ vi.mock('../src/http.js', async (orig) => ({
   }),
 }));
 
-const { eraseUser, auditPurgeRefs, purgeAuditLogs } = await import('../src/erasure.js');
+const { eraseUser, purgeAuditLogs } = await import('../src/erasure.js');
 const { buildServer } = await import('../src/server.js');
 const { loadConfig } = await import('../src/config.js');
 const { newProjectSecrets } = await import('../src/crypto.js');
@@ -25,9 +25,11 @@ const secrets = newProjectSecrets();
 const row = (over: Partial<ProjectRow> = {}): ProjectRow => ({ ref, name: 'n', status: 'ACTIVE', realtime: 'off', storage: 'shared', functions: 'off', pooler: 'off', secrets: Buffer.alloc(0), created_at: new Date(), updated_at: new Date(), ...over });
 
 // A fake Postgres: Storage objects the user owns (matched on text, so only the lower-case form finds them) and the auth tables.
-function fakeWorld(opts: { stubborn?: boolean } = {}) {
+// `remain`: tables whose rows are still there when looked at again (a trigger suppressed the DELETE or put rows back).
+function fakeWorld(opts: { stubborn?: boolean; remain?: string[] } = {}) {
   const objects: { bucket_id: string; name: string; owner: string }[] = [{ bucket_id: 'docs', name: 'a.txt', owner: lower }];
   const queries: { sql: string; params: unknown[] }[] = [];
+  const logins: { user: string; password: string; database: string; session: Record<string, unknown> }[] = [];
   const query = async (sql: string, params: unknown[] = []) => {
     queries.push({ sql, params });
     if (sql.includes('FROM storage.objects')) {
@@ -36,14 +38,23 @@ function fakeWorld(opts: { stubborn?: boolean } = {}) {
       return { rows: mine, rowCount: mine.length };
     }
     if (sql.includes('confdeltype')) return { rows: [{ table_name: 'scim_users', column_name: 'user_id' }], rowCount: 1 };
-    if (sql.includes('information_schema.columns')) return { rows: [{ table_name: 'sessions' }, { table_name: 'scim_users' }], rowCount: 2 };
+    if (sql.includes("a.attname = 'user_id'")) return { rows: [{ table_name: 'sessions' }, { table_name: 'scim_users' }], rowCount: 2 };
     if (sql.startsWith('DELETE FROM auth.')) {
       events.push(`delete ${sql.slice('DELETE FROM auth.'.length).split(' ')[0]}`);
       return { rows: [], rowCount: sql.includes('scim_users') && !events.some((e) => e.startsWith('gotrue')) ? 1 : 0 };
     }
-    return { rows: [], rowCount: 0 };
+    const still = (opts.remain ?? []).some((t) => new RegExp(`FROM auth\\."?${t}"? `).test(sql));
+    return { rows: [], rowCount: still ? 1 : 0 };
   };
-  const db = { asAdmin: async (_d: string, fn: (c: { query: typeof query }) => Promise<unknown>) => fn({ query }) };
+  const db = {
+    asAdmin: vi.fn(async () => {
+      throw new Error('a superuser session on a tenant database');
+    }),
+    withClient: async (user: string, password: string, database: string, fn: (c: { query: typeof query }) => Promise<unknown>, session: Record<string, unknown>) => {
+      logins.push({ user, password, database, session });
+      return fn({ query });
+    },
+  };
   const deleted: string[][] = [];
   const storage = {
     deleteObjects: vi.fn(async (_r: string, _k: string, _b: string, names: string[]) => {
@@ -53,7 +64,7 @@ function fakeWorld(opts: { stubborn?: boolean } = {}) {
       for (const n of names) objects.splice(objects.findIndex((o) => o.name === n), 1);
     }),
   };
-  return { objects, queries, db, storage, deleted };
+  return { objects, queries, logins, db, storage, deleted };
 }
 
 beforeEach(() => {
@@ -121,6 +132,32 @@ describe('eraseUser', () => {
   });
 });
 
+describe('erasure never runs on a superuser session: the tables carry the project owner\'s triggers', () => {
+  const run = (w: ReturnType<typeof fakeWorld>, over: Partial<ProjectRow> = {}) => eraseUser({ cfg, db: w.db as never, storage: w.storage as never }, row(over), secrets, lower);
+
+  it('logs in as auth_<ref> for auth.* and stor_<ref> for storage.objects, with their own passwords; asAdmin is never called', async () => {
+    const w = fakeWorld();
+    await run(w);
+    expect(w.db.asAdmin).not.toHaveBeenCalled();
+    expect([...new Set(w.logins.map((l) => `${l.user} ${l.password} ${l.database}`))].sort()).toEqual(
+      [`auth_${ref} ${secrets.passwords.auth} app_${ref}`, `stor_${ref} ${secrets.passwords.stor} app_${ref}`].sort(),
+    );
+    for (const l of w.logins) expect(l.session).toMatchObject({ application_name: 'multibase-erasure', options: expect.stringContaining('row_security=off') });
+    expect(w.queries.some((q) => /information_schema|SET (LOCAL )?ROLE/i.test(q.sql))).toBe(false);
+  });
+
+  it('a row that survives the sweep (suppressed or re-inserted by a trigger) fails the call', async () => {
+    await expect(run(fakeWorld({ remain: ['sessions'] }))).rejects.toThrow(/remain after erasure in auth: sessions$/);
+    await expect(run(fakeWorld({ remain: ['audit_log_entries'] }))).rejects.toThrow(/remain after erasure in auth: audit_log_entries$/);
+    await expect(run(fakeWorld({ remain: ['users'] }))).rejects.toThrow(/remain after erasure in auth: users$/);
+  });
+
+  it('a surviving SET NULL row fails the call BEFORE GoTrue deletes the user, while the row can still be found', async () => {
+    await expect(run(fakeWorld({ remain: ['scim_users'] }))).rejects.toThrow(/remain in auth\.scim_users/);
+    expect(events.some((e) => e.startsWith('gotrue'))).toBe(false);
+  });
+});
+
 describe('DELETE /api/projects/:ref/users/:userId', () => {
   function server(rows: { status: string }[]) {
     const w = fakeWorld();
@@ -158,24 +195,51 @@ describe('DELETE /api/projects/:ref/users/:userId', () => {
 });
 
 describe('A5: audit-log purge reaches every row that may own a database, and a missing database is not an error', () => {
-  it('includes FAILED, CREATING and DELETING rows', () => {
-    const statuses = ['ACTIVE', 'PAUSED', 'PAUSING', 'RESUMING', 'CREATING', 'DELETING', 'FAILED'];
-    expect(auditPurgeRefs(statuses.map((s, i) => ({ ref: `ref${i}`, status: s }) as never))).toEqual(statuses.map((_, i) => `ref${i}`));
-  });
+  const statuses = ['ACTIVE', 'PAUSED', 'PAUSING', 'RESUMING', 'CREATING', 'DELETING', 'FAILED'];
+  const refs = statuses.map((_, i) => `${String.fromCharCode(97 + i).repeat(10)}`);
+  const rows = statuses.map((status, i) => row({ ref: refs[i]!, status: status as ProjectRow['status'] }));
+  const registry = { secretsOf: () => secrets };
 
-  it('a missing database (3D000) is logged at info only; another error is still an error', async () => {
-    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
-    const err = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+  function world(opts: { closed?: string[]; fail?: string[]; remain?: string[] } = {}) {
+    const logins: string[] = [];
+    const sql: string[] = [];
     const db = {
-      asAdmin: async (database: string) => {
-        if (database === 'app_aaaaaaaaaa') throw Object.assign(new Error('database "app_aaaaaaaaaa" does not exist'), { code: '3D000' });
-        if (database === 'app_bbbbbbbbbb') throw Object.assign(new Error('permission denied'), { code: '42501' });
+      asAdmin: vi.fn(),
+      admin: { query: async (_s: string, p: string[]) => ({ rows: [], rowCount: (opts.closed ?? []).includes(p[0]!) ? 0 : 1 }) },
+      withClient: async (user: string, password: string, database: string, fn: (c: unknown) => Promise<unknown>) => {
+        logins.push(`${user} ${database} ${password === secrets.passwords.auth}`);
+        if ((opts.fail ?? []).includes(database)) throw Object.assign(new Error('permission denied'), { code: '42501' });
+        return fn({
+          query: async (s: string) => {
+            sql.push(s);
+            if (s.includes('AS cutoff')) return { rows: [{ cutoff: '2026-01-01' }], rowCount: 1 };
+            return { rows: [], rowCount: s.startsWith('SELECT 1') && (opts.remain ?? []).includes(database) ? 1 : 0 };
+          },
+        });
       },
     };
-    await purgeAuditLogs(db as never, ['aaaaaaaaaa', 'bbbbbbbbbb']);
-    expect(log).toHaveBeenCalledWith(expect.stringContaining('aaaaaaaaaa: skipped'));
-    expect(err).toHaveBeenCalledTimes(1);
-    expect(err).toHaveBeenCalledWith(expect.stringContaining('bbbbbbbbbb: permission denied'));
+    return { db, logins, sql };
+  }
+
+  it('every status is purged, logged in as auth_<ref> and never as the superuser', async () => {
+    const w = world();
+    await purgeAuditLogs(w.db as never, registry, rows);
+    expect(w.logins).toEqual(refs.map((r) => `auth_${r} app_${r} true`));
+    expect(w.db.asAdmin).not.toHaveBeenCalled();
+    expect(w.sql.filter((s) => s.startsWith('DELETE FROM auth.audit_log_entries'))).toHaveLength(refs.length);
+  });
+
+  it('a missing or closed database is logged at info only; errors and left-over entries are errors and do not stop the others', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const err = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const w = world({ closed: [`app_${refs[0]}`], fail: [`app_${refs[1]}`], remain: [`app_${refs[2]}`] });
+    await purgeAuditLogs(w.db as never, registry, rows.slice(0, 4));
+    expect(log).toHaveBeenCalledWith(expect.stringContaining(`${refs[0]}: skipped`));
+    expect(err.mock.calls.map((c) => String(c[0]))).toEqual([
+      `[audit-purge] ${refs[1]}: permission denied`,
+      `[audit-purge] ${refs[2]}: audit entries older than 90 days remain after deletion`,
+    ]);
+    expect(w.logins).toHaveLength(3); // none for the closed database
     log.mockRestore();
     err.mockRestore();
   });

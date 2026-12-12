@@ -1,10 +1,17 @@
 import pg from 'pg';
 import type { Config } from './config.js';
 
+export type SessionConfig = Pick<pg.ClientConfig, 'application_name' | 'options' | 'query_timeout'>;
+
+// A database a project owner can write to holds their code. Superuser sessions therefore fire no event trigger (login ones included, so
+// it has to be a startup option) and resolve unqualified names in pg_catalog only. They must never touch a tenant-writable relation:
+// its triggers would run as the superuser, and SET ROLE is no defence (the trigger can RESET ROLE). Use withClient with a project role.
+const ADMIN_SESSION: SessionConfig = { application_name: 'multibase-admin', options: '-c event_triggers=off -c search_path=pg_catalog' };
+
 export interface Db {
   admin: pg.Pool;
   registry: pg.Pool;
-  withClient<T>(user: string, password: string, database: string, fn: (c: pg.Client) => Promise<T>): Promise<T>;
+  withClient<T>(user: string, password: string, database: string, fn: (c: pg.Client) => Promise<T>, session?: SessionConfig): Promise<T>;
   asAdmin<T>(database: string, fn: (c: pg.Client) => Promise<T>): Promise<T>;
   close(): Promise<void>;
 }
@@ -21,8 +28,8 @@ export function createDb(cfg: Config): Db {
   admin.on('error', logPoolError('admin'));
   registry.on('error', logPoolError('registry'));
 
-  async function withClient<T>(user: string, password: string, database: string, fn: (c: pg.Client) => Promise<T>): Promise<T> {
-    const client = new pg.Client({ ...base, user, password, database });
+  async function withClient<T>(user: string, password: string, database: string, fn: (c: pg.Client) => Promise<T>, session: SessionConfig = {}): Promise<T> {
+    const client = new pg.Client({ ...base, ...session, user, password, database });
     client.on('error', logPoolError(`client ${user}`));
     await client.connect();
     try {
@@ -36,7 +43,7 @@ export function createDb(cfg: Config): Db {
     admin,
     registry,
     withClient,
-    asAdmin: (database, fn) => withClient('supabase_admin', cfg.superuserPassword, database, fn),
+    asAdmin: (database, fn) => withClient('supabase_admin', cfg.superuserPassword, database, fn, ADMIN_SESSION),
     close: async () => {
       await Promise.all([admin.end(), registry.end()]);
     },

@@ -97,7 +97,7 @@ describe('dash_<ref> for existing projects', () => {
     const inDb: string[] = [];
     // the in-database session answers the schema lookup the way the template database does
     const asAdmin = async (_db: string, fn: (c: { query: (s: string, a?: unknown[]) => Promise<{ rows: { nspname: string }[] }> }) => Promise<unknown>) =>
-      fn({ query: async (s) => (inDb.push(s), { rows: s.includes('FROM pg_namespace') ? ['public', 'auth', 'storage', 'extensions', 'realtime'].map((nspname) => ({ nspname })) : [] }) });
+      fn({ query: async (s) => (inDb.push(s), { rows: s.includes('FROM pg_catalog.pg_namespace') ? ['public', 'auth', 'storage', 'extensions', 'realtime'].map((nspname) => ({ nspname })) : [] }) });
     const p = new Provisioner({ cfg, db: { admin: { query }, asAdmin } } as never);
     await p.ensureDatabase({ ref, storage: 'off', realtime: 'off', functions: 'off', pooler: 'off' } as ProjectRow, secrets);
     expect(statements.some((s) => s.startsWith(`CREATE ROLE "dash_${ref}" LOGIN CONNECTION LIMIT`) && s.includes(secrets.passwords.dash))).toBe(true);
