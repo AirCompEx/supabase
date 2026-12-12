@@ -30,8 +30,9 @@ async function main(): Promise<void> {
 
   await bootstrapDatabase(cfg, db);
   await registry.assertKeysKnown();
-  const migrated = await registry.migrateSecrets((ref, fn) => provisioner.locked(ref, fn));
+  const migrated = await registry.migrateSecrets((ref, fn) => provisioner.locked(ref, fn), { migrateLegacy: cfg.migrateLegacySecrets });
   if (migrated > 0) console.log(`[controlplane] re-sealed ${migrated} project secret blob(s) bound to their project`);
+  if (cfg.migrateLegacySecrets) console.log('[controlplane] MULTIBASE_MIGRATE_LEGACY_SECRETS is set but no longer needed: remove it from the control plane environment (pre-v2 blobs are refused from now on)');
 
   const app = await buildServer(provisioner);
   await app.listen({ host: '0.0.0.0', port: cfg.port });

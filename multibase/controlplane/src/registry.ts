@@ -78,24 +78,39 @@ export class Registry {
     return filled;
   }
 
-  // Until migrateSecrets has run, rows sealed before the project binding (v1, no associated data) are still readable.
-  private allowLegacy = true;
+  // v1 blobs (sealed before the project binding, no associated data) are readable ONLY inside migrateSecrets and only when the
+  // operator asked for it; otherwise a registry writer could plant an old blob in another project's row and have it accepted.
+  private allowLegacy = false;
 
-  // One-time, idempotent startup migration: re-seals every v1 row as v2 (bound to its ref), then stops reading v1 at all, so a
-  // swapped-in old-format blob cannot be used to bypass the binding. Each row is handled under `lock` (the project's lifecycle lock)
-  // and written compare-and-set on the old blob, so a concurrent backfill or re-seal is never overwritten. Returns how many it moved.
-  async migrateSecrets(lock: <T>(ref: string, fn: () => Promise<T>) => Promise<T>): Promise<number> {
-    let moved = 0;
-    for (const { ref } of await this.list()) {
-      await lock(ref, async () => {
-        const row = await this.get(ref);
-        if (!row || !isLegacyBlob(row.secrets)) return;
-        const sealed = encryptSecrets(this.keys, this.activeKeyId, ref, this.secretsOf(row));
-        const res = await this.db.registry.query('UPDATE projects SET secrets = $3 WHERE ref = $1 AND secrets = $2', [ref, row.secrets, sealed]);
-        if ((res.rowCount ?? 0) > 0) moved++;
-      });
+  // Startup migration of v1 rows to v2 (bound to their ref). Legacy blobs are accepted only with `migrateLegacy` (the operator flag
+  // MULTIBASE_MIGRATE_LEGACY_SECRETS=1); if any exist without it, startup is refused and the message names the flag (never secrets).
+  // Each row is handled under `lock` (the project's lifecycle lock) and written compare-and-set on the old blob, so a concurrent
+  // backfill or re-seal is never overwritten. v1 is never read again afterwards. Returns how many rows it moved.
+  async migrateSecrets(lock: <T>(ref: string, fn: () => Promise<T>) => Promise<T>, opts: { migrateLegacy?: boolean } = {}): Promise<number> {
+    const legacyRefs = (await this.list()).filter((r) => isLegacyBlob(r.secrets)).map((r) => r.ref);
+    if (legacyRefs.length === 0) return 0;
+    if (!opts.migrateLegacy) {
+      throw new Error(
+        `refusing to start: the registry holds ${legacyRefs.length} project secret blob(s) in the pre-v2 format (no project binding): ${legacyRefs.join(', ')}. ` +
+          'If this is an upgrade from an older release, start the control plane once with MULTIBASE_MIGRATE_LEGACY_SECRETS=1 to re-seal them, then unset it. ' +
+          'If it is not, the registry was tampered with.',
+      );
     }
-    this.allowLegacy = false;
+    this.allowLegacy = true;
+    let moved = 0;
+    try {
+      for (const ref of legacyRefs) {
+        await lock(ref, async () => {
+          const row = await this.get(ref);
+          if (!row || !isLegacyBlob(row.secrets)) return;
+          const sealed = encryptSecrets(this.keys, this.activeKeyId, ref, this.secretsOf(row));
+          const res = await this.db.registry.query('UPDATE projects SET secrets = $3 WHERE ref = $1 AND secrets = $2', [ref, row.secrets, sealed]);
+          if ((res.rowCount ?? 0) > 0) moved++;
+        });
+      }
+    } finally {
+      this.allowLegacy = false;
+    }
     // anything still v1 (a failed CAS) must not go unnoticed: it would be unreadable from now on
     for (const r of await this.list()) if (isLegacyBlob(r.secrets)) throw new Error(`secrets of ${r.ref} are still in the pre-v2 format after the migration`);
     return moved;

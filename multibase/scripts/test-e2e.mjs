@@ -418,6 +418,31 @@ try {
       } catch (e) { console.error(`cleanup of ${victim}: ${e.message}`); }
     }
   });
+  // dash_<ref> inherits `postgres`: the stock pg_monitor (pg_read_all_stats) would let project A read the query text of project B's sessions
+  await check('dash_<ref> -> no cross-project reads: other projects\' query text hidden, no pg_monitor/pg_create_subscription, postgres holds no ADMIN OPTION', async () => {
+    const u = new URL(api('GET', `/api/projects/${A.ref}/connection`).json.connection_string);
+    const login = { user: decodeURIComponent(u.username), password: decodeURIComponent(u.password), host: 'db', port: 5432, database: `app_${A.ref}` };
+    const others = `usename ~ '^(auth|pgrst|stor|rt|fn|dash|pool)_[a-z]{10}$' and right(usename, 10) <> '${A.ref}'`;
+    const seen = Number(psql('postgres', `select count(*) from pg_stat_activity where ${others}`));
+    must(seen > 0, 'no session of another project is open, so the check below would be vacuous');
+    // (1) as dash_A, no row of another project's roles exposes query text (PostgreSQL shows '<insufficient privilege>' or nothing)
+    const leaked = psqlVia({ ...login, sql: `select count(*) from pg_stat_activity where ${others} and coalesce(query, '') not in ('', '<insufficient privilege>')` });
+    must(leaked.code === 0, `pg_stat_activity as dash_A: ${leaked.err.slice(0, 200)}`);
+    eq(leaked.out, '0', 'rows of other projects with readable query text');
+    // Studio's own-database views still answer
+    const own = psqlVia({ ...login, sql: 'select count(*) >= 1 from pg_stat_activity where datname = current_database()' });
+    must(own.code === 0 && own.out === 't', `Studio's own-database pg_stat_activity read failed: ${own.err.slice(0, 200)}`);
+    // (2) none of the monitoring / subscription powers reach dash_A
+    const priv = psql('postgres', 'select ' + ['pg_monitor', 'pg_read_all_stats', 'pg_read_all_settings', 'pg_stat_scan_tables', 'pg_create_subscription', 'pg_signal_backend'].map((r) => `pg_has_role('dash_${A.ref}', '${r}', 'USAGE')::text`).join(" || ',' || "));
+    eq(priv, 'false,false,false,false,false,false', 'dash_A: pg_monitor, pg_read_all_stats, pg_read_all_settings, pg_stat_scan_tables, pg_create_subscription, pg_signal_backend');
+    // (3) `postgres` (and every dash role) holds no ADMIN OPTION; its memberships are exactly the justified set
+    eq(psql('postgres', "select coalesce(string_agg(r.rolname || ' <- ' || m.rolname, ', '), '') from pg_auth_members a join pg_roles r on r.oid = a.roleid join pg_roles m on m.oid = a.member where a.admin_option and (m.rolname = 'postgres' or m.rolname ~ '^dash_[a-z]{10}$')"), '', 'ADMIN OPTION held by postgres or a dash role');
+    const members = psql('postgres', "select string_agg(r.rolname, ',' order by r.rolname) from pg_auth_members a join pg_roles r on r.oid = a.roleid join pg_roles m on m.oid = a.member where m.rolname = 'postgres'");
+    // anon/authenticated/service_role/authenticator: the stock API roles every project's grants refer to; pg_read_all_data: per database, dash_<ref> reaches only its own;
+    // supabase_privileged_role: stock role of the image (no superuser, createrole or bypassrls)
+    eq(members, 'anon,authenticated,authenticator,pg_read_all_data,service_role,supabase_privileged_role', 'memberships of postgres');
+    return `${seen} foreign sessions hidden; postgres member of ${members}, no ADMIN OPTION`;
+  });
   await check('roles: SET ROLE supabase_admin fails; A role cannot connect to app_B; no superuser password in project containers', async () => {
     const uri = JSON.parse(docker(['inspect', `rest-${A.ref}`]).out)[0].Config.Env.find((e) => e.startsWith('PGRST_DB_URI=')).slice(13);
     const pass = decodeURIComponent(new URL(uri).password);

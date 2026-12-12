@@ -13,6 +13,8 @@ export interface Config {
   prune: boolean;
   // minutes a row may sit in PAUSING/RESUMING before the periodic recovery runs its sequence again
   stuckMinutes: number;
+  // one-time operator flag (MULTIBASE_MIGRATE_LEGACY_SECRETS=1): accept and re-seal pre-v2 secret blobs at startup; otherwise they refuse startup
+  migrateLegacySecrets: boolean;
   realtimeEnabled: boolean;
   realtimeApiJwtSecret: string;
   supavisorApiJwtSecret: string;
@@ -62,6 +64,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     domain,
     prune: env['MULTIBASE_RECONCILE_PRUNE'] === '1',
     stuckMinutes: positiveNumber(env, 'MULTIBASE_STUCK_MINUTES', 2),
+    migrateLegacySecrets: env['MULTIBASE_MIGRATE_LEGACY_SECRETS'] === '1',
     realtimeEnabled,
     realtimeApiJwtSecret: realtimeEnabled ? required(env, 'REALTIME_API_JWT_SECRET') : '',
     supavisorApiJwtSecret: env['SUPAVISOR_API_JWT_SECRET'] ?? '',

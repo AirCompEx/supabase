@@ -2,6 +2,7 @@ import pg from 'pg';
 import type { Config } from './config.js';
 import type { Db } from './db.js';
 import { retry, sleep } from './http.js';
+import { warnOnPostgresMemberships } from './rolecheck.js';
 import { ident, lit, readSqlStatements } from './sql.js';
 
 const dbFile = (name: string): URL => new URL(`../../db/${name}`, import.meta.url);
@@ -49,6 +50,7 @@ export async function bootstrapDatabase(cfg: Config, db: Db): Promise<void> {
   }
 
   for (const stmt of readSqlStatements(dbFile('hardening.sql'))) await db.admin.query(stmt);
+  await warnOnPostgresMemberships(db);
   await db.admin.query(`ALTER ROLE pgbouncer PASSWORD ${lit(cfg.pgbouncerPassword)}`);
 
   const cpExists = await exists(db, "SELECT 1 FROM pg_roles WHERE rolname = 'multibase_cp'");
