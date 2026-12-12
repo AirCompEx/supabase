@@ -64,18 +64,32 @@ describe('F1: completion transitions never overwrite DELETING', () => {
     expect(order).toEqual(['create-done', 'delete']);
   });
 
-  it('a create that fails while DELETING rolls back but leaves DELETING (not FAILED)', async () => {
+  it('a create that fails while DELETING does NOT roll back (the queued fail-closed delete owns the teardown) and leaves DELETING', async () => {
     const { registry, row } = fakeRegistry('CREATING');
     const p = new Provisioner({ cfg, registry } as never);
     vi.spyOn(p, 'ensureRuntime').mockImplementation(async () => {
       await p.delete(ref);
       throw new Error('boom');
     });
-    vi.spyOn(p, 'teardown').mockResolvedValue(undefined);
+    const teardown = vi.spyOn(p, 'teardown').mockResolvedValue(undefined);
     vi.spyOn(p, 'runDelete').mockResolvedValue(undefined);
     vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    vi.spyOn(console, 'log').mockImplementation(() => undefined);
     await p.runCreate(ref);
+    expect(teardown).not.toHaveBeenCalled();
     expect(row.status).toBe('DELETING');
+  });
+
+  it('a create that fails while still CREATING rolls back (best-effort purge) and ends FAILED', async () => {
+    const { registry, row } = fakeRegistry('CREATING');
+    const p = new Provisioner({ cfg, registry } as never);
+    vi.spyOn(p, 'ensureRuntime').mockRejectedValue(new Error('boom'));
+    const teardown = vi.spyOn(p, 'teardown').mockResolvedValue(undefined);
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    await p.runCreate(ref);
+    expect(teardown).toHaveBeenCalledTimes(1);
+    expect(teardown.mock.calls[0]![2]).toEqual({ purgeObjects: true, bestEffort: true });
+    expect(row.status).toBe('FAILED');
   });
 
   it('a normal create still ends ACTIVE, a failed one FAILED', async () => {

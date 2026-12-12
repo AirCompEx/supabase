@@ -43,7 +43,7 @@ function setup() {
     pooler: { available: async () => false },
     db: { admin: { query: async (s: string) => (sql.push(s), { rows: [], rowCount: 0 }) } },
   };
-  return { p: new Provisioner(deps as never), sql, removed, moves };
+  return { p: new Provisioner(deps as never), sql, removed, moves, row };
 }
 
 beforeEach(() => {
@@ -87,6 +87,7 @@ describe('data rights: an indeterminate Storage tenant lookup never lets teardow
   // not stay half-built because Storage cannot be asked
   describe('rollback of a failed create purges Storage objects, best effort', () => {
     const failCreate = (t: ReturnType<typeof setup>) => {
+      t.row.status = 'CREATING'; // a create in flight (the rollback is skipped when a delete was accepted meanwhile)
       vi.spyOn(t.p, 'ensureRuntime').mockRejectedValue(new Error('boom'));
       return t.p.runCreate(ref);
     };

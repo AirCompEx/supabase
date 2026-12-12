@@ -152,3 +152,80 @@ describe('B1: the startup reconcile is retried until one run succeeds', () => {
     expect(await done).toBe(1);
   });
 });
+
+// A CREATING or FAILED row left by a crash is dismantled with the same best-effort purge as runCreate's rollback: a purge failure or a
+// missing Storage service must not stop the teardown (nothing retries a FAILED row but the next reconcile). DELETING stays fail-closed.
+describe('reconcile teardown of CREATING / FAILED / DELETING rows', () => {
+  const ref = 'abcdefghij';
+  function setup(status: string, storage: { available: boolean; purgeFails: boolean }) {
+    const calls: string[] = [];
+    const moves: string[] = [];
+    const removed: string[] = [];
+    const row = { ref, name: 'n', status, realtime: 'off', storage: 'shared', functions: 'off', pooler: 'off', secrets: Buffer.alloc(0) };
+    const deps = {
+      cfg: { prune: false, domain: 'localhost', realtimeEnabled: false },
+      registry: {
+        list: async () => [{ ...row }],
+        get: async () => ({ ...row }),
+        backfillSecrets: async () => ({ service_role_key: 'k' }),
+        remove: async (r: string) => void removed.push(r),
+        setStatusIf: async (_r: string, from: string, to: string) => (moves.push(`${from}->${to}`), true),
+      },
+      db: { admin: { query: async (s: string) => (calls.push(`sql ${s.slice(0, 20)}`), { rows: [], rowCount: 0 }) } },
+      docker: { listProjectContainers: async () => [], remove: async () => undefined },
+      caddy: { routeIds: async () => [], removeRoute: async () => undefined },
+      storage: {
+        available: async () => storage.available,
+        listTenants: async () => [],
+        hasTenant: async () => true,
+        purgeObjects: async () => {
+          calls.push('purge');
+          if (storage.purgeFails) throw new Error('storage down');
+        },
+        deleteTenant: async () => void calls.push('delete tenant'),
+      },
+      realtime: { available: async () => false },
+      pooler: { enabled: false, available: async () => false },
+      functionsStore: { listProjects: async () => [], removeProject: async () => undefined },
+    };
+    return { p: new Provisioner(deps as never), calls, moves, removed };
+  }
+  const quiet = () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    vi.spyOn(console, 'log').mockImplementation(() => undefined);
+  };
+
+  for (const status of ['CREATING', 'FAILED']) {
+    it(`${status}: a failing purge is logged, the tenant is still deleted and the database dropped`, async () => {
+      quiet();
+      const t = setup(status, { available: true, purgeFails: true });
+      await reconcile(t.p);
+      expect(t.calls).toContain('purge');
+      expect(t.calls).toContain('delete tenant');
+      expect(t.calls.some((c) => c.startsWith('sql DROP DATABASE'))).toBe(true);
+      expect(t.moves).toEqual(status === 'CREATING' ? ['CREATING->FAILED'] : []);
+      vi.restoreAllMocks();
+    });
+
+    it(`${status}: Storage unavailable does not throw, the teardown finishes`, async () => {
+      const err = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      vi.spyOn(console, 'log').mockImplementation(() => undefined);
+      const t = setup(status, { available: false, purgeFails: false });
+      await reconcile(t.p);
+      expect(t.calls.some((c) => c.startsWith('sql DROP DATABASE'))).toBe(true);
+      expect(err.mock.calls.some((c) => String(c[0]).includes('[LOUD]'))).toBe(true);
+      expect(err.mock.calls.some((c) => String(c[0]).startsWith('[reconcile]'))).toBe(false); // nothing was thrown into the per-project catch
+      vi.restoreAllMocks();
+    });
+  }
+
+  it('DELETING stays fail-closed: a failing purge keeps the tenant, the database and the row', async () => {
+    quiet();
+    const t = setup('DELETING', { available: true, purgeFails: true });
+    await reconcile(t.p);
+    expect(t.calls).not.toContain('delete tenant');
+    expect(t.calls.some((c) => c.startsWith('sql DROP DATABASE'))).toBe(false);
+    expect(t.removed).toEqual([]);
+    vi.restoreAllMocks();
+  });
+});

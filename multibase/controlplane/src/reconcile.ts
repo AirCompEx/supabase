@@ -103,11 +103,11 @@ export async function reconcile(p: Provisioner): Promise<void> {
         switch (current.status) {
           case 'CREATING':
             log(`${row.ref} was mid-create: rolling back`);
-            await p.teardown(current, secrets, { purgeObjects: false });
+            await p.teardown(current, secrets, { purgeObjects: true, bestEffort: true });
             await registry.setStatusIf(row.ref, 'CREATING', 'FAILED');
             break;
           case 'FAILED':
-            await p.teardown(current, secrets, { purgeObjects: false });
+            await p.teardown(current, secrets, { purgeObjects: true, bestEffort: true });
             break;
           case 'DELETING':
             log(`${row.ref} was mid-delete: finishing`);

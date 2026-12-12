@@ -183,7 +183,16 @@ export class Provisioner {
       if (await this.deps.registry.setStatusIf(ref, 'CREATING', 'ACTIVE')) log(`${ref} ACTIVE`);
       else log(`${ref} create finished but the project is no longer CREATING (delete requested); leaving the status`);
     } catch (err) {
-      console.error(`[provision] create ${ref} failed, rolling back: ${err instanceof Error ? err.message : String(err)}`);
+      console.error(`[provision] create ${ref} failed: ${err instanceof Error ? err.message : String(err)}`);
+      // A DELETE accepted while the create ran (status DELETING) owns the teardown: its queued runDelete runs next under this lock and is
+      // fail-closed (a failed purge keeps the tenant and database). A best-effort rollback here could drop the Storage tenant and the
+      // database after a failed purge, and that delete would then find no tenant and orphan the objects. So leave everything in place.
+      const current = await this.deps.registry.get(ref);
+      if (current && current.status !== 'CREATING') {
+        log(`${ref} create failed but the project is ${current.status} (delete requested); skipping the rollback, the queued delete tears it down`);
+        return;
+      }
+      console.error(`[provision] rolling back create ${ref}`);
       // the route and Storage tenant are live from ensureRuntime on, so an upload may already have happened: purge, best effort
       await this.teardown(row, secrets, { purgeObjects: true, bestEffort: true }).catch((e: unknown) => console.error(`[provision] rollback of ${ref} incomplete: ${String(e)}`));
       await this.deps.registry.setStatusIf(ref, 'CREATING', 'FAILED');

@@ -1,9 +1,9 @@
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 // @ts-expect-error plain .mjs script, no declarations
-import { appendEnvPairs, writeEnvAtomic } from '../../scripts/env-keys.mjs';
+import { appendEnvPairs, removeStaleEnvTemps, writeEnvAtomic } from '../../scripts/env-keys.mjs';
 
 const dirs: string[] = [];
 afterEach(() => dirs.splice(0).forEach((d) => rmSync(d, { recursive: true, force: true })));
@@ -83,5 +83,33 @@ describe('writeEnvAtomic', () => {
     writeEnvAtomic(fresh, 'NEW=1\n', { create: true });
     expect(readFileSync(fresh, 'utf8')).toBe('NEW=1\n');
     expect(dirOf(p).filter((n) => n.endsWith('.tmp'))).toEqual([]);
+  });
+});
+
+describe('stale temp files of a crashed writeEnvAtomic', () => {
+  const HOUR = 60 * 60 * 1000;
+  const stale = '.env.1234.deadbeef.tmp';
+  const fresh = '.env.5678.cafef00d.tmp';
+  const ago = (ms: number): Date => new Date(Date.now() - ms);
+
+  it('removes a temp file older than 1 hour, keeps a fresh one, the real .env and unrelated files', () => {
+    const p = envWith('KEEP=me\n');
+    const dir = join(p, '..');
+    for (const n of [stale, fresh, '.env.example', '.env.1234.notahex.tmp']) writeFileSync(join(dir, n), 'x');
+    utimesSync(join(dir, stale), ago(2 * HOUR), ago(2 * HOUR));
+    utimesSync(join(dir, fresh), ago(5 * 60 * 1000), ago(5 * 60 * 1000));
+    writeEnvAtomic(p, 'KEEP=me2\n');
+    expect(readdirSync(dir).sort()).toEqual(['.env', '.env.1234.notahex.tmp', '.env.example', fresh].sort());
+    expect(readFileSync(p, 'utf8')).toBe('KEEP=me2\n');
+  });
+
+  it('appendEnvPairs cleans too, and cleanup never throws (missing directory)', () => {
+    const p = envWith('A=1\n');
+    const dir = join(p, '..');
+    writeFileSync(join(dir, stale), 'x');
+    utimesSync(join(dir, stale), ago(3 * HOUR), ago(3 * HOUR));
+    appendEnvPairs(p, pairs);
+    expect(readdirSync(dir)).toEqual(['.env']);
+    expect(() => removeStaleEnvTemps(join(dir, 'nope'))).not.toThrow();
   });
 });

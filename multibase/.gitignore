@@ -1,6 +1,8 @@
 .claude/worktrees/
 .env
 *.env
+.env.*
+!.env.example
 node_modules/
 data/
 dist/
