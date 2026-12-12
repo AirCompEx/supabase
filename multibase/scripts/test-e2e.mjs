@@ -438,10 +438,138 @@ try {
     // (3) `postgres` (and every dash role) holds no ADMIN OPTION; its memberships are exactly the justified set
     eq(psql('postgres', "select coalesce(string_agg(r.rolname || ' <- ' || m.rolname, ', '), '') from pg_auth_members a join pg_roles r on r.oid = a.roleid join pg_roles m on m.oid = a.member where a.admin_option and (m.rolname = 'postgres' or m.rolname ~ '^dash_[a-z]{10}$')"), '', 'ADMIN OPTION held by postgres or a dash role');
     const members = psql('postgres', "select string_agg(r.rolname, ',' order by r.rolname) from pg_auth_members a join pg_roles r on r.oid = a.roleid join pg_roles m on m.oid = a.member where m.rolname = 'postgres'");
-    // anon/authenticated/service_role/authenticator: the stock API roles every project's grants refer to; pg_read_all_data: per database, dash_<ref> reaches only its own;
-    // supabase_privileged_role: stock role of the image (no superuser, createrole or bypassrls)
-    eq(members, 'anon,authenticated,authenticator,pg_read_all_data,service_role,supabase_privileged_role', 'memberships of postgres');
+    // anon/authenticated/service_role/authenticator: the stock API roles every project's grants refer to;
+    // supabase_privileged_role: stock role of the image (no superuser, createrole or bypassrls).
+    // pg_read_all_data is NOT in the set: membership is cluster-wide, and it reads pg_authid (every project's password verifiers)
+    eq(members, 'anon,authenticated,authenticator,service_role,supabase_privileged_role', 'memberships of postgres');
     return `${seen} foreign sessions hidden; postgres member of ${members}, no ADMIN OPTION`;
+  });
+
+  // pg_read_all_data used to reach pg_authid through dash_<ref> -> postgres: every other project's role verifiers were readable
+  await check('dash_<ref> -> no password verifiers: pg_authid / pg_shadow denied as dash_A and after SET ROLE postgres; catalogs hold nothing of other tenants; Studio-style reads still work', async () => {
+    const u = new URL(api('GET', `/api/projects/${A.ref}/connection`).json.connection_string);
+    const login = { user: decodeURIComponent(u.username), password: decodeURIComponent(u.password), host: 'db', port: 5432, database: `app_${A.ref}` };
+    const dash = `dash_${A.ref}`;
+    const inDb = (sql) => docker(['exec', DB, 'psql', '-U', 'supabase_admin', '-h', '127.0.0.1', '-d', `app_${A.ref}`, '-Atqc', sql]);
+    // non-vacuous: the verifiers exist (count only, never the value)
+    must(Number(psql('postgres', "select count(*) from pg_authid where rolpassword is not null and rolname ~ '^(auth|pgrst|stor|rt|fn|dash|pool)_[a-z]{10}$'")) > 0, 'no project role carries a verifier, so the denial below would be vacuous');
+    eq(psql('postgres', `select pg_has_role('${dash}', 'pg_read_all_data', 'USAGE')::text || ',' || has_table_privilege('${dash}', 'pg_authid', 'SELECT')::text || ',' || has_table_privilege('postgres', 'pg_authid', 'SELECT')::text || ',' || has_table_privilege('${dash}', 'pg_shadow', 'SELECT')::text`), 'false,false,false,false', 'dash_A: pg_read_all_data, SELECT on pg_authid / postgres on pg_authid / dash_A on pg_shadow');
+    const denied = [
+      'select rolpassword from pg_authid',
+      'select count(*) from pg_authid',
+      "select count(*) from pg_authid where rolname like '%\\_" + B.ref + "'",
+      'select * from pg_shadow',
+      'select passwd from pg_shadow',
+      'select subconninfo from pg_subscription',
+      'select * from pg_user_mapping',
+    ];
+    const chains = [[`set role "${dash}"`], [`set role "${dash}"`, 'set role postgres']];
+    for (const chain of chains) {
+      for (const q of denied) {
+        const viaSuper = inDb([...chain, q].join('; '));
+        must(viaSuper.code !== 0 && /permission denied/i.test(viaSuper.err), `${chain.join(' -> ')}: "${q}" was not refused (code ${viaSuper.code}): ${viaSuper.err.slice(0, 160)}`);
+      }
+    }
+    // the same through dash_A's own login, the way Studio connects (and after SET ROLE postgres)
+    for (const pre of [[], ['set role postgres']]) {
+      for (const q of denied) {
+        const r = psqlVia({ ...login, sql: [...pre, q] });
+        must(r.code !== 0 && /permission denied/i.test(r.err), `login dash_A${pre.length ? ' -> postgres' : ''}: "${q}" was not refused (code ${r.code}): ${r.err.slice(0, 160)}`);
+      }
+    }
+    // other cluster-wide catalogs a tenant must not read anything of another tenant's from
+    const quiet = psqlVia({
+      ...login,
+      sql: [
+        "select count(*) from pg_user_mappings where umoptions is not null",
+        'select count(*) from pg_stat_replication where client_addr is not null or sent_lsn is not null or state is not null',
+        "select count(*) from pg_stat_ssl where client_dn is not null or issuer_dn is not null or client_serial is not null",
+        "select count(*) from pg_db_role_setting, unnest(setconfig) s where s ~* '(secret|password|token|key)'",
+        "select count(*) from pg_roles where rolpassword is not null and rolpassword <> '********'",
+      ],
+    });
+    must(quiet.code === 0, `cluster catalog probe failed: ${quiet.err.slice(0, 200)}`);
+    eq(quiet.out.split('\n').join(','), '0,0,0,0,0', 'rows of user mapping options / replication details / ssl identities / secret-looking role settings / unmasked verifiers');
+    // Studio's table editor: still reads everything it lists, in its own database
+    const reads = [
+      'select count(*) from auth.users',
+      'select count(*) from auth.identities',
+      'select count(*) from storage.objects',
+      'select count(*) from storage.buckets',
+      "select count(*) from public.pooled_a", // created through the pooler as pool_<ref>: readable through the default privileges
+      'select count(*) from information_schema.tables',
+      'select count(*) from pg_stat_activity where datname = current_database()',
+    ];
+    for (const q of reads) {
+      const r = psqlVia({ ...login, sql: q });
+      must(r.code === 0, `Studio-style read "${q}" failed as dash_A: ${r.err.slice(0, 200)}`);
+    }
+    // a table made through the pooler AFTER the grants (the default-privilege path), then dropped
+    const pool = poolerLogin(A.ref);
+    try {
+      eq(psqlVia({ ...pool, sql: 'create table public.e2e_after_grants(id int); insert into public.e2e_after_grants values (7)' }).code, 0, 'create through the pooler');
+      eq(psqlVia({ ...login, sql: 'select id from public.e2e_after_grants' }).out, '7', 'dash_A reads a table the pooler role made later');
+    } finally {
+      psqlVia({ ...pool, sql: 'drop table if exists public.e2e_after_grants' });
+    }
+    return `${denied.length} verifier/secret reads refused in 4 contexts; ${reads.length} Studio reads and a later pooler table readable`;
+  });
+
+  // db/hardening.sql runs at every control-plane start. A plain REVOKE of a membership fails with "dependent privileges exist" once postgres
+  // has granted the role onward; every revoke carries CASCADE. Proven in one rolled-back transaction: nothing of the setup survives the run.
+  await check('hardening.sql: succeeds twice in a row and removes grants postgres made onward (CASCADE); a plain REVOKE fails on the same state', async () => {
+    const stmts = readFileSync(join(root, 'db', 'hardening.sql'), 'utf8')
+      .split('\n').filter((l) => !l.trim().startsWith('--')).join('\n')
+      .split(/;\s*(?:\n|$)/).map((s) => s.trim()).filter(Boolean);
+    const shared = ['anon', 'authenticated', 'service_role', 'authenticator', 'pg_monitor', 'pg_create_subscription', 'pg_signal_backend', 'pg_read_all_data', 'supabase_privileged_role'];
+    const probe = `e2e_dep_${Date.now()}`;
+    const setup = [
+      'begin',
+      `create role ${probe} nologin`,
+      `grant ${shared.join(', ')} to postgres with admin option`,
+      'set role postgres',
+      // dependent grants: made BY postgres, through its ADMIN OPTION (supautils refuses `authenticator` here: reserved, superusers only)
+      `grant ${shared.filter((r) => r !== 'authenticator').join(', ')} to ${probe}`,
+      'reset role',
+      `select 'dependent=' || count(*) from pg_auth_members a join pg_roles g on g.oid = a.grantor where g.rolname = 'postgres'`,
+    ];
+    const run = (lines) => {
+      const r = spawnSync('docker', ['exec', '-i', DB, 'psql', '-U', 'supabase_admin', '-h', '127.0.0.1', '-d', 'postgres', '-Atq', '-v', 'ON_ERROR_STOP=1'], { encoding: 'utf8', input: lines.map((l) => `${l};\n`).join('') });
+      return { code: r.status, out: (r.stdout ?? '').trim(), err: (r.stderr ?? '').trim() };
+    };
+    // negative control: the pre-fix statement on the same state
+    const plain = run([...setup, 'revoke pg_monitor from postgres', 'rollback']);
+    must(plain.code !== 0 && /dependent privileges exist/.test(plain.err), `a plain REVOKE did not fail on a dependent grant, so the control proves nothing: ${plain.err.slice(0, 200)} ${plain.out}`);
+    must(/dependent=([1-9]\d*)/.test(plain.out), `setup made no dependent grant: ${plain.out}`);
+    // the real file, twice (idempotence), then nothing postgres granted onward is left
+    const real = run([...setup, ...stmts, ...stmts, `select 'after=' || count(*) from pg_auth_members a join pg_roles g on g.oid = a.grantor where g.rolname = 'postgres'`, `select 'held=' || count(*) from pg_auth_members a join pg_roles m on m.oid = a.member where m.rolname = '${probe}'`, 'rollback']);
+    must(real.code === 0, `hardening.sql failed on a state with dependent grants: ${real.err.slice(0, 300)}`);
+    must(/after=0/.test(real.out) && /held=0/.test(real.out), `dependent grants survived the hardening run: ${real.out}`);
+    eq(psql('postgres', `select count(*) from pg_roles where rolname = '${probe}'`), '0', 'throwaway role left behind (the transaction was not rolled back)');
+    return `${stmts.length} statements x2 ok on a state with ${/dependent=(\d+)/.exec(plain.out)?.[1]} dependent grants; plain REVOKE refused`;
+  });
+
+  // scripts/teardown.mjs must only ever touch this installation's containers
+  await check('teardown dry run: lists this installation\'s project containers, skips another installation\'s (changes nothing)', async () => {
+    const foreign = 'auth-zzzzzzzzzz';
+    for (const n of ['auth', 'rest']) eq(docker(['inspect', '-f', '{{index .Config.Labels "multibase.install"}}', `${n}-${A.ref}`]).out, 'multibase', `${n}-${A.ref} installation label`);
+    docker(['rm', '-f', foreign]);
+    const made = docker(['create', '--name', foreign, '--label', 'multibase.project=zzzzzzzzzz', '--label', 'multibase.install=e2e-other-installation', DB_IMAGE, 'true']);
+    must(made.code === 0, `could not create the foreign container: ${made.err.slice(0, 200)}`);
+    try {
+      const before = docker(['ps', '-aq', '--filter', 'label=multibase.project']).out.split('\n').filter(Boolean).length;
+      const r = spawnSync('node', [join(root, 'scripts', 'teardown.mjs')], { encoding: 'utf8' });
+      must(r.status === 0, `dry run exited ${r.status}: ${r.stderr.slice(0, 200)}`);
+      const listed = r.stdout.split('project container(s) of this installation:')[1] ?? '';
+      must(listed.includes(`auth-${A.ref}`) && listed.includes(`rest-${A.ref}`), `own project containers are not listed: ${r.stdout.slice(0, 300)}`);
+      must(!listed.split('\n').some((l) => l.trim() === foreign), 'the foreign container is listed for removal');
+      must(new RegExp(`skipping ${foreign} .*another installation \\(multibase\\.install=e2e-other-installation\\)`).test(r.stdout), `the foreign container is not reported as skipped: ${r.stdout.slice(0, 400)}`);
+      must(r.stdout.includes('dry run: nothing changed'), 'not a dry run');
+      eq(docker(['ps', '-aq', '--filter', 'label=multibase.project']).out.split('\n').filter(Boolean).length, before, 'containers after the dry run');
+      return `${before - 1} own containers listed, foreign skipped`;
+    } finally {
+      docker(['rm', '-f', foreign]);
+    }
   });
   await check('roles: SET ROLE supabase_admin fails; A role cannot connect to app_B; no superuser password in project containers', async () => {
     const uri = JSON.parse(docker(['inspect', `rest-${A.ref}`]).out)[0].Config.Env.find((e) => e.startsWith('PGRST_DB_URI=')).slice(13);

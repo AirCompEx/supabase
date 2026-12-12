@@ -95,7 +95,9 @@ describe('dash_<ref> for existing projects', () => {
       return { rows: [], rowCount: 0 };
     });
     const inDb: string[] = [];
-    const asAdmin = async (_db: string, fn: (c: { query: (s: string) => Promise<void> }) => Promise<unknown>) => fn({ query: async (s) => void inDb.push(s) });
+    // the in-database session answers the schema lookup the way the template database does
+    const asAdmin = async (_db: string, fn: (c: { query: (s: string, a?: unknown[]) => Promise<{ rows: { nspname: string }[] }> }) => Promise<unknown>) =>
+      fn({ query: async (s) => (inDb.push(s), { rows: s.includes('FROM pg_namespace') ? ['public', 'auth', 'storage', 'extensions', 'realtime'].map((nspname) => ({ nspname })) : [] }) });
     const p = new Provisioner({ cfg, db: { admin: { query }, asAdmin } } as never);
     await p.ensureDatabase({ ref, storage: 'off', realtime: 'off', functions: 'off', pooler: 'off' } as ProjectRow, secrets);
     expect(statements.some((s) => s.startsWith(`CREATE ROLE "dash_${ref}" LOGIN CONNECTION LIMIT`) && s.includes(secrets.passwords.dash))).toBe(true);
@@ -106,6 +108,11 @@ describe('dash_<ref> for existing projects', () => {
     expect(inDb).toContain(`GRANT CREATE ON SCHEMA public TO "dash_${ref}"`);
     expect(inDb).toContain(`ALTER DEFAULT PRIVILEGES FOR ROLE "dash_${ref}" IN SCHEMA public GRANT ALL ON TABLES TO postgres, anon, authenticated, service_role`);
     expect(inDb.some((s) => s.includes('pool_'))).toBe(false); // no pooler on this project
+    // Studio's reads come from grants to dash_<ref> in this database, not from pg_read_all_data (revoked from postgres cluster-wide)
+    expect(inDb).toContain(`GRANT SELECT ON ALL TABLES IN SCHEMA "auth" TO "dash_${ref}"`);
+    expect(inDb).toContain(`ALTER DEFAULT PRIVILEGES FOR ROLE "auth_${ref}" IN SCHEMA "auth" GRANT SELECT ON TABLES TO "dash_${ref}"`);
+    expect([...statements, ...inDb].some((s) => /pg_read_all_data/.test(s))).toBe(false);
+    expect(statements.some((s) => /ON SCHEMA|ALL TABLES/.test(s))).toBe(false); // nothing cluster-wide: the read grants run in the project database only
   });
 
   it('a registry row sealed before dash_ existed gets a dash password, and keeps the pool one', async () => {

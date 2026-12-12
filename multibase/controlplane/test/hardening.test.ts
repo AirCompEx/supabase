@@ -236,7 +236,7 @@ describe('F2: a failed pause or resume settles in a stable status', () => {
       expect(b.resume).toHaveBeenCalledWith(ref);
     });
 
-    it('leaves a young row (a sequence is probably still running), a stable row, and a row whose lock is held', async () => {
+    it('leaves a young row (a sequence is probably still running), a stable row, and skips a row whose lock is held (retried next tick)', async () => {
       const young = stuck('PAUSING', 1000);
       expect(await recoverStuck(young.p, minAge, now)).toEqual([]);
       expect(young.pause).not.toHaveBeenCalled();
@@ -248,14 +248,15 @@ describe('F2: a failed pause or resume settles in a stable status', () => {
       const running = new Promise<void>((r) => (started = r));
       const holder = held.p.locked(ref, () => new Promise<void>((r) => { release = r; started(); }));
       await running;
-      const done = recoverStuck(held.p, minAge, now); // queued behind the lock holder, which is the sequence that owns the row
+      expect(await recoverStuck(held.p, minAge, now)).toEqual([]); // the holder is the sequence that owns the row: not waited for
+      expect(held.pause).not.toHaveBeenCalled();
       release();
       await holder;
-      await done;
-      expect(held.pause).toHaveBeenCalledTimes(1); // runs after the holder is done, because the row was still PAUSING and old
+      expect(await recoverStuck(held.p, minAge, now)).toEqual([ref]); // the next tick takes it, the row still being PAUSING and old
+      expect(held.pause).toHaveBeenCalledTimes(1);
     });
 
-    it('skips a row another sequence finished while recoverStuck waited for the lock', async () => {
+    it('skips a row another sequence finished before recoverStuck got the lock', async () => {
       const s = stuck('PAUSING', minAge * 2);
       let release!: () => void;
       let started!: () => void;
@@ -265,11 +266,103 @@ describe('F2: a failed pause or resume settles in a stable status', () => {
         s.row.status = 'PAUSED'; // the owner completed
       });
       await running;
-      const done = recoverStuck(s.p, minAge, now);
+      const skipped = recoverStuck(s.p, minAge, now);
       release();
       await holder;
-      await done;
+      await skipped;
+      expect(await recoverStuck(s.p, minAge, now)).toEqual([]); // the next tick sees PAUSED
       expect(s.pause).not.toHaveBeenCalled();
+    });
+
+    // two projects share a registry; the first has a held lock
+    function twoProjects(statusA: Status, statusB: Status) {
+      const mk = (r: string, status: Status) => ({ ref: r, name: 'n', status, realtime: 'off', storage: 'off', functions: 'off', pooler: 'off', secrets: Buffer.alloc(0), created_at: new Date(), updated_at: new Date(1_000_000 - minAge * 2) }) as ProjectRow;
+      const rows = new Map<string, ProjectRow>([['aaaaaaaaaa', mk('aaaaaaaaaa', statusA)], ['bbbbbbbbbb', mk('bbbbbbbbbb', statusB)]]);
+      const registry = {
+        list: async () => [...rows.values()].map((r) => ({ ...r })),
+        get: async (r: string) => (rows.has(r) ? { ...rows.get(r)! } : undefined),
+        setStatusIf: async (r: string, from: Status | Status[], to: Status) => {
+          await tick();
+          const row = rows.get(r);
+          if (!row || !(Array.isArray(from) ? from : [from]).includes(row.status)) return false;
+          row.status = to;
+          row.updated_at = new Date(1_000_000);
+          return true;
+        },
+      };
+      const p = new Provisioner({ cfg, registry } as never);
+      const pause = vi.spyOn(p, 'runPause').mockResolvedValue(undefined);
+      const resume = vi.spyOn(p, 'runResume').mockResolvedValue(undefined);
+      return { rows, p, pause, resume };
+    }
+
+    it('a project whose lock is held for a long time does not block the recovery of a later project', async () => {
+      const t = twoProjects('PAUSING', 'RESUMING');
+      let release!: () => void;
+      let started!: () => void;
+      const running = new Promise<void>((r) => (started = r));
+      const holder = t.p.locked('aaaaaaaaaa', () => new Promise<void>((r) => { release = r; started(); })); // a create/resume holding it for minutes
+      await running;
+      // old code: awaited A's lock first, so this never settled before release()
+      expect(await recoverStuck(t.p, minAge, now)).toEqual(['bbbbbbbbbb']);
+      expect(t.resume).toHaveBeenCalledWith('bbbbbbbbbb');
+      expect(t.pause).not.toHaveBeenCalled();
+      release();
+      await holder;
+    });
+
+    it('runs at most 3 recoveries at once, and does not wait for one to finish before starting the next', async () => {
+      const mk = (i: number) => ({ ref: `r${String(i).padStart(9, 'a')}`.slice(0, 10), name: 'n', status: 'PAUSING', realtime: 'off', storage: 'off', functions: 'off', pooler: 'off', secrets: Buffer.alloc(0), created_at: new Date(), updated_at: new Date(1_000_000 - minAge * 2) }) as ProjectRow;
+      const rows = new Map(Array.from({ length: 6 }, (_, i) => [mk(i).ref, mk(i)] as const));
+      expect(rows.size).toBe(6);
+      const registry = {
+        list: async () => [...rows.values()].map((r) => ({ ...r })),
+        get: async (r: string) => ({ ...rows.get(r)! }),
+        setStatusIf: async () => true,
+      };
+      const p = new Provisioner({ cfg, registry } as never);
+      let active = 0;
+      let peak = 0;
+      const gates: (() => void)[] = [];
+      vi.spyOn(p, 'runPause').mockImplementation(async () => {
+        active++;
+        peak = Math.max(peak, active);
+        await new Promise<void>((r) => gates.push(r));
+        active--;
+      });
+      const done = recoverStuck(p, minAge, now);
+      await tick(20);
+      expect(active).toBe(3);
+      while (gates.length > 0 || active > 0) {
+        gates.splice(0).forEach((g) => g());
+        await tick(5);
+      }
+      expect(await done).toHaveLength(6);
+      expect(peak).toBe(3);
+    });
+
+    // F6 of the review: the compare-and-set that touches updated_at was ignored, so a DELETE accepted between the re-read and the
+    // touch still had its project resumed
+    it('a project that became DELETING between the re-read and the touch is left alone: no runResume, no runPause, not reported', async () => {
+      const s = stuck('RESUMING', minAge * 2);
+      const real = s.registry.setStatusIf.bind(s.registry);
+      let gate!: () => void;
+      const gated = new Promise<void>((r) => (gate = r));
+      let reached!: () => void;
+      const atTouch = new Promise<void>((r) => (reached = r));
+      (s.registry as unknown as { setStatusIf: unknown }).setStatusIf = async (r: string, from: Status | Status[], to: Status) => {
+        reached();
+        await gated; // the touch is in flight...
+        return real(r, from, to); // ...and the row is compared when it lands
+      };
+      const done = recoverStuck(s.p, minAge, now);
+      await atTouch;
+      s.row.status = 'DELETING'; // DELETE accepted under the transition lock meanwhile
+      gate();
+      expect(await done).toEqual([]);
+      expect(s.resume).not.toHaveBeenCalled();
+      expect(s.pause).not.toHaveBeenCalled();
+      expect(s.row.status).toBe('DELETING');
     });
 
     it('a failing sequence is logged, not thrown, and its row is touched so it retries after the threshold, not every tick', async () => {
@@ -420,7 +513,7 @@ describe('F5: a new project database refuses connections until its ACL is final'
       void args;
       return { rows: [], rowCount: 0 };
     };
-    const asAdmin = async (_db: string, fn: (c: { query: (s: string) => Promise<void> }) => Promise<unknown>) => fn({ query: async (s) => void log.push(`IN-DB ${s}`) });
+    const asAdmin = async (_db: string, fn: (c: { query: (s: string) => Promise<{ rows: unknown[] }> }) => Promise<unknown>) => fn({ query: async (s) => (log.push(`IN-DB ${s}`), { rows: [] }) });
     const p = new Provisioner({ cfg, db: { admin: { query }, asAdmin } } as never);
     return { log, go: () => p.ensureDatabase({ ref, storage: 'off', realtime: 'off', functions: 'off', pooler: 'off' } as ProjectRow, secrets) };
   }

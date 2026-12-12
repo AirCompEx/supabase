@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { newProjectSecrets } from '../src/crypto.js';
-import { allRoleNames, connectStatements, createRoleStatements, PROJECT_ROLE_RE, projectRoles, settingStatement } from '../src/roles.js';
+import { allRoleNames, connectStatements, createRoleStatements, dashReadStatements, PROJECT_ROLE_RE, projectRoles, settingStatement, STUDIO_SCHEMAS } from '../src/roles.js';
 import { ident, readSqlStatements } from '../src/sql.js';
 
 const ref = 'abcdefghij';
@@ -103,7 +103,7 @@ describe('db/ SQL files', () => {
   // dash_<ref> is a member of postgres: whatever postgres can do cluster-wide, every project owner can do to the other projects
   it('strips postgres of the cluster-wide powers its dash_<ref> members inherit through SET ROLE', () => {
     const stmts = readSqlStatements(new URL('../../db/hardening.sql', import.meta.url));
-    expect(stmts).toContain('REVOKE pg_signal_backend FROM postgres');
+    expect(stmts).toContain('REVOKE pg_signal_backend FROM postgres CASCADE');
     expect(stmts).toContain('ALTER ROLE postgres NOCREATEDB NOCREATEROLE NOREPLICATION');
   });
 
@@ -113,5 +113,41 @@ describe('db/ SQL files', () => {
     expect(sql).toMatch(/pooler\s+text NOT NULL CHECK \(pooler\s+IN \('off','shared'\)\)/);
     expect(sql).toMatch(/ENABLE ROW LEVEL SECURITY/);
     expect(sql).not.toMatch(/CREATE POLICY|FORCE ROW/);
+  });
+});
+
+describe('dashReadStatements: what Studio reads, granted to dash_<ref> inside its own database (pg_read_all_data is revoked cluster-wide)', () => {
+  const all = { storage: true, realtime: true, functions: true, pooler: true };
+  const none = { storage: false, realtime: false, functions: false, pooler: false };
+  const dash = `"dash_${ref}"`;
+
+  it('USAGE + SELECT on tables and sequences for each Studio schema that exists, and default privileges for what is created later', () => {
+    const stmts = dashReadStatements(ref, all, [...STUDIO_SCHEMAS]);
+    for (const s of STUDIO_SCHEMAS) {
+      expect(stmts).toContain(`GRANT USAGE ON SCHEMA "${s}" TO ${dash}`);
+      expect(stmts).toContain(`GRANT SELECT ON ALL TABLES IN SCHEMA "${s}" TO ${dash}`);
+      expect(stmts).toContain(`GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA "${s}" TO ${dash}`);
+    }
+    // objects the project's own service roles create later (migrations run as auth_<ref>, stor_<ref>, rt_<ref>, pool_<ref>)
+    for (const [role, schema] of [[`auth_${ref}`, 'auth'], [`stor_${ref}`, 'storage'], [`rt_${ref}`, 'realtime'], [`pool_${ref}`, 'public'], ['supabase_admin', 'extensions']] as const) {
+      expect(stmts).toContain(`ALTER DEFAULT PRIVILEGES FOR ROLE "${role}" IN SCHEMA "${schema}" GRANT SELECT ON TABLES TO ${dash}`);
+      expect(stmts).toContain(`ALTER DEFAULT PRIVILEGES FOR ROLE "${role}" IN SCHEMA "${schema}" GRANT USAGE, SELECT ON SEQUENCES TO ${dash}`);
+    }
+  });
+
+  it('names only roles that exist for this project, and only schemas that are present', () => {
+    const stmts = dashReadStatements(ref, none, ['public', 'auth']).join('\n');
+    expect(stmts).not.toMatch(/stor_|rt_|pool_/);
+    expect(stmts).not.toMatch(/"storage"|"realtime"|"extensions"/);
+    expect(dashReadStatements(ref, all, [])).toEqual([]);
+  });
+
+  it('nothing cluster-wide: no role membership, no PUBLIC, no other grantee, no write privilege, every statement scoped to a schema', () => {
+    for (const s of dashReadStatements(ref, all, [...STUDIO_SCHEMAS])) {
+      expect(s).not.toMatch(/pg_read_all_data|pg_read_all_stats|pg_monitor|pg_authid|WITH GRANT|INSERT|UPDATE|DELETE|ALL PRIVILEGES/i);
+      expect(s).not.toMatch(/\bTO PUBLIC\b/);
+      expect(s).toMatch(/IN SCHEMA|ON SCHEMA/);
+      expect(s.endsWith(` TO ${dash}`), s).toBe(true);
+    }
   });
 });

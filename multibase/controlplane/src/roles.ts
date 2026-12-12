@@ -87,6 +87,42 @@ export function createRoleStatements(spec: RoleSpec, exists: boolean, parentSett
   ];
 }
 
+// The schemas Studio's table editor lists. Whichever of these exist in a project database get the read grants below.
+export const STUDIO_SCHEMAS = ['public', 'auth', 'storage', 'extensions', 'realtime'] as const;
+
+// Studio reads through dash_<ref> (a member of `postgres`). `postgres` used to hold pg_read_all_data for that, which also reads the
+// cluster-wide catalogs (pg_authid: every project's password verifiers), so db/hardening.sql revokes it. What the table editor needs is
+// granted here instead, to dash_<ref> alone and inside ITS OWN database: USAGE on the schemas, SELECT on their tables and sequences, and
+// default privileges so objects the services create later (a GoTrue/Storage/Realtime migration after an image upgrade, a table made
+// through the pooler) stay readable. Nothing here is cluster-wide. Run as the superuser, inside the project database; idempotent.
+// `present`: the schemas that exist in that database (GRANT ... ON SCHEMA of a missing one would fail).
+export function dashReadStatements(ref: string, flags: ServiceFlags, present: readonly string[]): string[] {
+  const dash = ident(`dash_${ref}`);
+  // who creates objects in each schema: the services' stock roles and this project's own login roles (their migrations run as them,
+  // so they own what they create, and an owner's default privileges are the ones that apply)
+  const creators: Record<(typeof STUDIO_SCHEMAS)[number], string[]> = {
+    public: [...(flags.pooler ? [`pool_${ref}`] : []), 'supabase_admin'],
+    auth: [`auth_${ref}`, 'supabase_auth_admin', 'supabase_admin'],
+    storage: [...(flags.storage ? [`stor_${ref}`] : []), 'supabase_storage_admin', 'supabase_admin'],
+    extensions: ['supabase_admin'],
+    realtime: [...(flags.realtime ? [`rt_${ref}`] : []), 'supabase_realtime_admin', 'supabase_admin'],
+  };
+  const out: string[] = [];
+  for (const schema of STUDIO_SCHEMAS) {
+    if (!present.includes(schema)) continue;
+    const s = ident(schema);
+    out.push(`GRANT USAGE ON SCHEMA ${s} TO ${dash}`, `GRANT SELECT ON ALL TABLES IN SCHEMA ${s} TO ${dash}`, `GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA ${s} TO ${dash}`);
+    for (const creator of creators[schema]) {
+      const c = ident(creator);
+      out.push(
+        `ALTER DEFAULT PRIVILEGES FOR ROLE ${c} IN SCHEMA ${s} GRANT SELECT ON TABLES TO ${dash}`,
+        `ALTER DEFAULT PRIVILEGES FOR ROLE ${c} IN SCHEMA ${s} GRANT USAGE, SELECT ON SEQUENCES TO ${dash}`,
+      );
+    }
+  }
+  return out;
+}
+
 // `extra`: stock roles that need CONNECT too (pgbouncer, for Supavisor's auth_query, when the project has a pooler tenant)
 export function connectStatements(database: string, roles: RoleSpec[], extra: string[] = []): string[] {
   return [

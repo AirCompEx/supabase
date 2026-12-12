@@ -65,6 +65,16 @@ export class Docker {
     return (parseJson(res.body) as { Config: { Labels: Record<string, string> | null } }).Config.Labels?.[label] ?? '';
   }
 
+  // The compose project this process runs in, read from its own container (the hostname is the container id unless overridden).
+  // undefined outside compose, when the container cannot be inspected, or without a hostname.
+  async ownComposeProject(hostname: string | undefined = process.env['HOSTNAME']): Promise<string | undefined> {
+    if (!hostname) return undefined;
+    const res = await this.call('GET', `/containers/${encodeURIComponent(hostname)}/json`);
+    if (res.status !== 200) return undefined;
+    const labels = (parseJson(res.body) as { Config?: { Labels?: Record<string, string> | null } } | undefined)?.Config?.Labels;
+    return labels?.['com.docker.compose.project'] || undefined;
+  }
+
   async isRunning(name: string): Promise<boolean> {
     const res = await this.call('GET', `/containers/${encodeURIComponent(name)}/json`);
     if (res.status !== 200) return false;

@@ -7,12 +7,25 @@ const dbWith = (rows: { role: string; admin: boolean }[]) => ({ admin: { query: 
 
 describe('db/hardening.sql: cross-tenant memberships of postgres', () => {
   const stmts = readSqlStatements(new URL('../../db/hardening.sql', import.meta.url));
-  it('revokes pg_monitor and pg_create_subscription from postgres', () => {
-    expect(stmts).toContain('REVOKE pg_monitor FROM postgres');
-    expect(stmts).toContain('REVOKE pg_create_subscription FROM postgres');
+  it('revokes pg_monitor, pg_create_subscription and pg_signal_backend from postgres', () => {
+    expect(stmts).toContain('REVOKE pg_monitor FROM postgres CASCADE');
+    expect(stmts).toContain('REVOKE pg_create_subscription FROM postgres CASCADE');
+    expect(stmts).toContain('REVOKE pg_signal_backend FROM postgres CASCADE');
   });
-  it('revokes the ADMIN OPTION on every shared role and pg_read_all_data', () => {
-    for (const r of ['anon', 'authenticated', 'service_role', 'authenticator', 'pg_read_all_data']) expect(stmts).toContain(`REVOKE ADMIN OPTION FOR ${r} FROM postgres`);
+  it('revokes pg_read_all_data from postgres: it reads pg_authid, the other projects\' password verifiers', () => {
+    expect(stmts).toContain('REVOKE pg_read_all_data FROM postgres CASCADE');
+    expect(POSTGRES_MEMBERSHIP_ALLOWLIST).not.toContain('pg_read_all_data');
+  });
+  it('revokes the ADMIN OPTION on every shared role', () => {
+    for (const r of ['anon', 'authenticated', 'service_role', 'authenticator', 'pg_read_all_data', 'supabase_privileged_role']) expect(stmts).toContain(`REVOKE ADMIN OPTION FOR ${r} FROM postgres CASCADE`);
+  });
+  it('every REVOKE of a role from postgres carries CASCADE (a dependent grant made by postgres makes a plain REVOKE fail the bootstrap)', () => {
+    const revokes = stmts.filter((s) => /^REVOKE\b/i.test(s));
+    expect(revokes.length).toBeGreaterThanOrEqual(10);
+    for (const s of revokes) expect(s, s).toMatch(/ FROM postgres CASCADE$/);
+  });
+  it('is idempotent as text: only ALTER ROLE and REVOKE statements, nothing that fails on a second run', () => {
+    for (const s of stmts) expect(s, s).toMatch(/^(ALTER ROLE|REVOKE) /);
   });
 });
 

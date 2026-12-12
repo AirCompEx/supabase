@@ -2,9 +2,10 @@ import type { Db } from './db.js';
 
 // Every project's dash_<ref> is a member of `postgres`, so whatever `postgres` is a member of, every project owner inherits.
 // db/hardening.sql strips the stock memberships down to this set (measured on the image after the revokes, PostgreSQL 17):
-// the shared API roles (kept, so the stock grants and Studio keep working), pg_read_all_data (per database; dash_<ref> connects to
-// its own only) and supabase_privileged_role (stock, needed by the image). None of them may carry ADMIN OPTION.
-export const POSTGRES_MEMBERSHIP_ALLOWLIST: readonly string[] = ['anon', 'authenticated', 'service_role', 'authenticator', 'pg_read_all_data', 'supabase_privileged_role'];
+// the shared API roles (kept, so the stock grants and Studio keep working) and supabase_privileged_role (stock, needed by the image).
+// None of them may carry ADMIN OPTION. pg_read_all_data is NOT here: it reads the cluster-wide catalogs (pg_authid) and membership is
+// not per database, so Studio's reads are granted to dash_<ref> inside its own database instead (roles.ts dashReadStatements).
+export const POSTGRES_MEMBERSHIP_ALLOWLIST: readonly string[] = ['anon', 'authenticated', 'service_role', 'authenticator', 'supabase_privileged_role'];
 
 export interface Membership {
   role: string;

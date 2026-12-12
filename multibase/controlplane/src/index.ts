@@ -26,7 +26,10 @@ async function main(): Promise<void> {
   const pooler = new PoolerAdmin(cfg.supavisorApiJwtSecret);
   const functionsStore = new FunctionsStore(cfg.functionsDir, new URL('../../functions/main/index.ts', import.meta.url));
   const health = new HealthChecker(cfg, db, docker, storage, realtime, pooler);
-  const provisioner = new Provisioner({ cfg, db, registry, docker, caddy, storage, realtime, pooler, functionsStore, health });
+  // which installation made a project container (scripts/teardown.mjs removes only its own); failing to learn it is not fatal
+  const installId = cfg.installId || (await docker.ownComposeProject().catch(() => undefined));
+  if (!installId) console.error('[controlplane] compose project unknown: new project containers get no multibase.install label (teardown then matches them by network)');
+  const provisioner = new Provisioner({ cfg, db, registry, docker, caddy, storage, realtime, pooler, functionsStore, health, ...(installId ? { installId } : {}) });
 
   await bootstrapDatabase(cfg, db);
   await registry.assertKeysKnown();
@@ -67,7 +70,9 @@ async function main(): Promise<void> {
       .finally(() => { repairing = false; });
   }, 3_000);
   // every 30 s: a row stuck in PAUSING/RESUMING for over cfg.stuckMinutes (a transient registry error, a failed undo) is finished by
-  // re-running its sequence; separate from the route repair above so a long sequence never delays routes
+  // re-running its sequence; separate from the route repair above so a long sequence never delays routes. A pass recovers up to
+  // STUCK_RECOVERY_CONCURRENCY projects at once and skips a project whose lock is held (retried next tick), so one long sequence
+  // does not keep the projects after it waiting while the pass is active.
   let recovering = false;
   setInterval(() => {
     if (recovering) return;

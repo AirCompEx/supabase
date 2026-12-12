@@ -15,6 +15,8 @@ export interface Config {
   stuckMinutes: number;
   // one-time operator flag (MULTIBASE_MIGRATE_LEGACY_SECRETS=1): accept and re-seal pre-v2 secret blobs at startup; otherwise they refuse startup
   migrateLegacySecrets: boolean;
+  // explicit installation id for the multibase.install container label; empty: the control plane reads its own compose project
+  installId: string;
   realtimeEnabled: boolean;
   realtimeApiJwtSecret: string;
   supavisorApiJwtSecret: string;
@@ -65,6 +67,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     prune: env['MULTIBASE_RECONCILE_PRUNE'] === '1',
     stuckMinutes: positiveNumber(env, 'MULTIBASE_STUCK_MINUTES', 2),
     migrateLegacySecrets: env['MULTIBASE_MIGRATE_LEGACY_SECRETS'] === '1',
+    installId: env['MULTIBASE_INSTALL_ID'] ?? '',
     realtimeEnabled,
     realtimeApiJwtSecret: realtimeEnabled ? required(env, 'REALTIME_API_JWT_SECRET') : '',
     supavisorApiJwtSecret: env['SUPAVISOR_API_JWT_SECRET'] ?? '',

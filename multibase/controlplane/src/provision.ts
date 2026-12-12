@@ -4,11 +4,11 @@ import type { Config } from './config.js';
 import { newProjectSecrets, randomHex, randomRef, type ProjectSecrets } from './crypto.js';
 import type { Db } from './db.js';
 import type { Docker } from './docker.js';
-import { authName, containersFor, functionsName, projectHost, restName, SPEC_LABEL, specStamp } from './containers.js';
+import { authName, containersFor, functionsName, INSTALL_LABEL, projectHost, restName, SPEC_LABEL, specStamp } from './containers.js';
 import type { HealthChecker } from './health.js';
 import { sleep } from './http.js';
 import type { ProjectRow, Registry, Status } from './registry.js';
-import { allRoleNames, connectStatements, createRoleStatements, dbName, projectRoles } from './roles.js';
+import { allRoleNames, connectStatements, createRoleStatements, dashReadStatements, dbName, projectRoles, STUDIO_SCHEMAS } from './roles.js';
 import { ident, lit } from './sql.js';
 import type { FunctionsStore } from './functions.js';
 import type { PoolerAdmin } from './pooler.js';
@@ -37,13 +37,25 @@ export interface Deps {
   pooler: PoolerAdmin;
   functionsStore: FunctionsStore;
   health: HealthChecker;
+  // compose project of this installation, written on every project container it creates (INSTALL_LABEL); undefined when unknown
+  installId?: string;
 }
 
 class Mutex {
   private tail: Promise<unknown> = Promise.resolve();
+  private pending = 0;
+  // true while a task holds the lock or waits for it
+  get busy(): boolean {
+    return this.pending > 0;
+  }
   run<T>(fn: () => Promise<T>): Promise<T> {
+    this.pending++;
     const next = this.tail.then(fn, fn);
     this.tail = next.catch(() => undefined);
+    const done = (): void => {
+      this.pending--;
+    };
+    next.then(done, done);
     return next;
   }
 }
@@ -66,6 +78,13 @@ export class Provisioner {
       this.perProject.set(ref, m);
     }
     return m.run(fn);
+  }
+
+  // Like `locked`, but never waits: when the project's lock is held (or queued) the task is not run and { ran: false } comes back.
+  // The busy check and the enqueue happen in the same tick, so nothing can take the lock in between.
+  async tryLocked<T>(ref: string, fn: () => Promise<T>): Promise<{ ran: true; value: T } | { ran: false }> {
+    if (this.perProject.get(ref)?.busy) return { ran: false };
+    return { ran: true, value: await this.locked(ref, fn) };
   }
 
   // ---- lifecycle entry points: set the transitional status synchronously, finish in the background ----
@@ -324,6 +343,10 @@ export class Provisioner {
       ...(row.pooler !== 'off' ? [{ role: `pool_${ref}`, readers: 'anon, authenticated, service_role' }] : []),
     ];
     await this.deps.db.asAdmin(database, async (c) => {
+      // Studio's reads, per database (db/hardening.sql took pg_read_all_data away from postgres: it reached pg_authid cluster-wide)
+      const present = (await c.query<{ nspname: string }>('SELECT nspname FROM pg_namespace WHERE nspname = ANY($1)', [[...STUDIO_SCHEMAS]])).rows.map((r) => r.nspname);
+      const flags = { storage: row.storage !== 'off', realtime: row.realtime !== 'off', functions: row.functions !== 'off', pooler: row.pooler !== 'off' };
+      for (const stmt of dashReadStatements(ref, flags, present)) await c.query(stmt);
       for (const { role, readers } of creators) {
         await c.query(`GRANT CREATE ON SCHEMA public TO ${ident(role)}`);
         for (const obj of ['TABLES', 'SEQUENCES', 'FUNCTIONS']) {
@@ -350,7 +373,7 @@ export class Provisioner {
         log(`${spec.name}: spec changed, recreating`);
         await this.deps.docker.remove(spec.name);
       }
-      const labelled = { ...spec, labels: { ...spec.labels, [SPEC_LABEL]: stamp } };
+      const labelled = { ...spec, labels: { ...spec.labels, [SPEC_LABEL]: stamp, ...(this.deps.installId ? { [INSTALL_LABEL]: this.deps.installId } : {}) } };
       if (!(await this.deps.docker.exists(spec.name))) await this.deps.docker.create(labelled);
       await this.deps.docker.start(spec.name);
     }
@@ -463,6 +486,8 @@ export class Provisioner {
     await this.deps.docker.remove(functionsName(row.ref));
     await this.deps.functionsStore.removeProject(row.ref);
     if (row.storage !== 'off' && (await this.deps.storage.available())) {
+      // hasTenant throws on an indeterminate answer (a 5xx, a proxy page): the teardown stops here, the project stays DELETING and the
+      // delete is retried, instead of treating "could not ask" as "no tenant" and dropping the database under the object files
       if (opts.purgeObjects && secrets && (await this.deps.storage.hasTenant(row.ref))) await this.deps.storage.purgeObjects(row.ref, secrets.service_role_key);
       await this.deps.storage.deleteTenant(row.ref);
     } else if (row.storage !== 'off' && opts.purgeObjects) {

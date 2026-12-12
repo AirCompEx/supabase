@@ -103,6 +103,11 @@ export const containersFor = (cfg: Config, ref: string, s: ProjectSecrets, funct
 
 export const SPEC_LABEL = 'multibase.spec';
 
+// The compose project of the installation that created a project container. A Docker daemon can host several installations, all with
+// multibase.project=<ref> containers; scripts/teardown.mjs removes only the ones labelled with its own installation. Not part of the spec
+// stamp (adding it must not recreate the running containers); containers made before it existed have none and are matched by network.
+export const INSTALL_LABEL = 'multibase.install';
+
 // fingerprint of everything that defines a container, so reconcile can tell when an upgrade changed it
 export const specStamp = (spec: ContainerSpec): string =>
   createHash('sha256').update(JSON.stringify([spec.image, spec.env, spec.cmd, spec.extraHosts, spec.volumeMounts, spec.memoryBytes, spec.network, ...(spec.stampExtra === undefined ? [] : [spec.stampExtra])])).digest('hex').slice(0, 16);

@@ -110,25 +110,44 @@ export async function reconcile(p: Provisioner): Promise<void> {
 // the status is only changed by a sequence running under the project lock, so once the lock is ours and the row is still transitional
 // and not recently touched, no sequence owns it any more and it is run again. Every step is idempotent and failure-safe (settleBack).
 // Returns the refs it re-ran. `minAgeMs`: how long a row may sit in the status before this takes it (config stuckMinutes).
-export async function recoverStuck(p: Provisioner, minAgeMs: number, now: () => number = Date.now): Promise<string[]> {
+// Projects are recovered at most STUCK_RECOVERY_CONCURRENCY at a time, and a project whose lock is held is skipped, not waited for:
+// the holder is the sequence that owns the row (a create or resume holds the lock for minutes), and the next tick looks again. Waiting
+// would keep every later project's recovery behind it for as long as the pass runs.
+export const STUCK_RECOVERY_CONCURRENCY = 3;
+
+export async function recoverStuck(p: Provisioner, minAgeMs: number, now: () => number = Date.now, concurrency = STUCK_RECOVERY_CONCURRENCY): Promise<string[]> {
   const { registry } = p.deps;
   const old = (r: { updated_at: Date }): boolean => now() - r.updated_at.getTime() >= minAgeMs;
   const rerun: string[] = [];
-  for (const listed of await registry.list()) {
-    if ((listed.status !== 'PAUSING' && listed.status !== 'RESUMING') || !old(listed)) continue;
-    await p
-      .locked(listed.ref, async () => {
-        // the listing is old: whoever held the lock may have finished it (or the project was deleted) meanwhile
-        const row = await registry.get(listed.ref);
-        if (!row || row.status !== listed.status || !old(row)) return;
-        log(`${row.ref} has been ${row.status} for over ${Math.round(minAgeMs / 1000)} s with nothing running: finishing`);
-        // touch updated_at first, so a sequence that keeps failing is retried every minAgeMs and not on every tick
-        await registry.setStatusIf(row.ref, row.status, row.status);
-        rerun.push(row.ref);
-        await (row.status === 'PAUSING' ? p.runPause(row.ref) : p.runResume(row.ref));
-      })
-      .catch((e: unknown) => console.error(`[reconcile] stuck ${listed.status} ${listed.ref}: ${e instanceof Error ? e.message : String(e)}`));
-  }
+  const candidates = (await registry.list()).filter((r) => (r.status === 'PAUSING' || r.status === 'RESUMING') && old(r));
+
+  const recoverOne = async (listed: (typeof candidates)[number]): Promise<void> => {
+    const outcome = await p.tryLocked(listed.ref, async () => {
+      // the listing is old: whoever held the lock may have finished it (or the project was deleted) meanwhile
+      const row = await registry.get(listed.ref);
+      if (!row || row.status !== listed.status || !old(row)) return;
+      // touch updated_at first, so a sequence that keeps failing is retried every minAgeMs and not on every tick. This compare-and-set is
+      // also the check-and-start: a DELETE accepted since the re-read above (status DELETING, set under the transition lock, which this
+      // lock does not exclude) makes it fail, and then nothing is started for that row.
+      if (!(await registry.setStatusIf(row.ref, row.status, row.status))) {
+        log(`${row.ref} is no longer ${row.status} (changed while recovering); leaving it`);
+        return;
+      }
+      log(`${row.ref} has been ${row.status} for over ${Math.round(minAgeMs / 1000)} s with nothing running: finishing`);
+      rerun.push(row.ref);
+      await (row.status === 'PAUSING' ? p.runPause(row.ref) : p.runResume(row.ref));
+    });
+    if (!outcome.ran) log(`${listed.ref} is busy (its lock is held); retrying on the next tick`);
+  };
+
+  let next = 0;
+  const worker = async (): Promise<void> => {
+    while (next < candidates.length) {
+      const listed = candidates[next++]!;
+      await recoverOne(listed).catch((e: unknown) => console.error(`[reconcile] stuck ${listed.status} ${listed.ref}: ${e instanceof Error ? e.message : String(e)}`));
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(Math.max(1, concurrency), candidates.length) }, worker));
   return rerun;
 }
 
