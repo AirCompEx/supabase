@@ -14,6 +14,7 @@ import { RealtimeAdmin } from './realtime.js';
 import { Registry } from './registry.js';
 import { buildServer } from './server.js';
 import { StorageAdmin } from './storage.js';
+import { StorageFiles } from './storage-files.js';
 
 async function main(): Promise<void> {
   const cfg = loadConfig();
@@ -21,6 +22,7 @@ async function main(): Promise<void> {
   const docker = new Docker(cfg.dockerSocket);
   const caddy = new CaddyAdmin(cfg.caddySocket);
   const storage = new StorageAdmin(cfg.storageAdminKey, cfg.domain);
+  const storageFiles = new StorageFiles(cfg.storageDir);
   const registry = new Registry(db, new Map([[cfg.masterKeyId, cfg.masterKey]]), cfg.masterKeyId);
   const realtime = new RealtimeAdmin(cfg.realtimeApiJwtSecret, cfg.domain);
   const pooler = new PoolerAdmin(cfg.supavisorApiJwtSecret);
@@ -29,9 +31,11 @@ async function main(): Promise<void> {
   // which installation made a project container (scripts/teardown.mjs removes only its own); failing to learn it is not fatal
   const installId = cfg.installId || (await docker.ownComposeProject().catch(() => undefined));
   if (!installId) console.error('[controlplane] compose project unknown: new project containers get no multibase.install label (teardown then matches them by network)');
-  const provisioner = new Provisioner({ cfg, db, registry, docker, caddy, storage, realtime, pooler, functionsStore, health, ...(installId ? { installId } : {}) });
+  const provisioner = new Provisioner({ cfg, db, registry, docker, caddy, storage, storageFiles, realtime, pooler, functionsStore, health, ...(installId ? { installId } : {}) });
 
   await bootstrapDatabase(cfg, db);
+  // before serving or reconciling: both can copy multibase_template
+  await provisioner.recoverRealtimeTemplate();
   await registry.assertKeysKnown();
   const migrated = await registry.migrateSecrets((ref, fn) => provisioner.locked(ref, fn), { migrateLegacy: cfg.migrateLegacySecrets });
   if (migrated > 0) console.log(`[controlplane] re-sealed ${migrated} project secret blob(s) bound to their project`);
@@ -83,6 +87,16 @@ async function main(): Promise<void> {
   const purgeAudit = (): void => void runAuditPurge(registry, db).catch((e: unknown) => console.error(`[audit] ${String(e)}`));
   purgeAudit();
   setInterval(purgeAudit, 24 * 3600 * 1000);
+  // same cadence: the sidecars of resumable uploads whose object was deleted since (by the project's users, not through this process)
+  const sweepSidecars = async (): Promise<void> => {
+    for (const row of await registry.list()) {
+      if (row.storage === 'off') continue;
+      await storageFiles.removeStaleSidecars(row.ref).catch((e: unknown) => console.error(`[storage-sweep] ${row.ref}: ${String(e)}`));
+    }
+  };
+  const sweep = (): void => void sweepSidecars().catch((e: unknown) => console.error(`[storage-sweep] ${String(e)}`));
+  sweep();
+  setInterval(sweep, 24 * 3600 * 1000);
 }
 
 main().catch((err: unknown) => {

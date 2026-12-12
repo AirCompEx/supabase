@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { reconcile, reconcileUntilDone } from '../src/reconcile.js';
 import { Provisioner } from '../src/provision.js';
 
-function fakeProvisioner(opts: { rows: number; dbs: string[]; prune: boolean; containers?: string[] }) {
+function fakeProvisioner(opts: { rows: number; dbs: string[]; prune: boolean; containers?: string[]; files?: string[] }) {
   const removeOrphan = vi.fn(async () => undefined);
   const p = {
     deps: {
@@ -21,6 +21,7 @@ function fakeProvisioner(opts: { rows: number; dbs: string[]; prune: boolean; co
       storage: { available: async () => false, listTenants: async () => [] },
       pooler: { enabled: false },
       functionsStore: { listProjects: async () => [] },
+      storageFiles: { listProjects: async () => opts.files ?? [] },
     },
     locked: <T>(_ref: string, fn: () => Promise<T>) => fn(),
     removeOrphan,
@@ -65,6 +66,16 @@ describe('reconcile', () => {
   });
 });
 
+describe('reconcile: files left on the storage volume', () => {
+  it('a project known only by its directory there is an orphan', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const { p, removeOrphan } = fakeProvisioner({ rows: 1, dbs: [], prune: false, files: ['abcdefghij'] });
+    await reconcile(p);
+    expect(removeOrphan).toHaveBeenCalledWith('abcdefghij', { purgeData: false });
+    warn.mockRestore();
+  });
+});
+
 describe('Provisioner.removeOrphan', () => {
   const ref = 'abcdefghij';
   function setup() {
@@ -74,6 +85,7 @@ describe('Provisioner.removeOrphan', () => {
       caddy: { removeRoute: async () => void calls.push('caddy route') },
       docker: { remove: async (n: string) => void calls.push(`container ${n}`) },
       functionsStore: { removeProject: async () => void calls.push('functions dir') },
+      storageFiles: { removeProject: async () => void calls.push('storage files') },
       storage: { available: async () => true, deleteTenant: async () => void calls.push('storage tenant') },
       realtime: { available: async () => true, deleteTenant: async () => void calls.push('realtime tenant') },
       pooler: { available: async () => true, deleteTenant: async () => void calls.push('pooler tenant') },
@@ -88,6 +100,7 @@ describe('Provisioner.removeOrphan', () => {
     expect(calls).toContain('caddy route');
     expect(calls.filter((c) => c.startsWith('container '))).toHaveLength(3);
     expect(calls).not.toContain('storage tenant');
+    expect(calls).not.toContain('storage files');
     expect(calls).not.toContain('functions dir');
     expect(calls.some((c) => c.startsWith('sql'))).toBe(false); // no DROP DATABASE / DROP ROLE, no slot clean-up
   });
@@ -96,6 +109,7 @@ describe('Provisioner.removeOrphan', () => {
     const { p, calls } = setup();
     await p.removeOrphan(ref, { purgeData: true });
     expect(calls).toContain('storage tenant');
+    expect(calls).toContain('storage files');
     expect(calls).toContain('functions dir');
     expect(calls.some((c) => c.startsWith('sql DROP DATABASE'))).toBe(true);
   });
@@ -141,16 +155,7 @@ describe('B1: the startup reconcile is retried until one run succeeds', () => {
     expect(n).toBe(3);
     vi.restoreAllMocks();
   });
-
-  it('is not awaited by the caller that wants to keep serving: the promise is pending while the run is', async () => {
-    let release!: () => void;
-    const gate = new Promise<void>((r) => (release = r));
-    const done = reconcileUntilDone(() => gate);
-    const state = await Promise.race([done.then(() => 'done'), Promise.resolve('pending')]);
-    expect(state).toBe('pending');
-    release();
-    expect(await done).toBe(1);
-  });
+  // that the real startup caller does not await it: startup.test.ts
 });
 
 // A CREATING or FAILED row left by a crash is dismantled with the same best-effort purge as runCreate's rollback: a purge failure or a
@@ -171,7 +176,8 @@ describe('reconcile teardown of CREATING / FAILED / DELETING rows', () => {
         remove: async (r: string) => void removed.push(r),
         setStatusIf: async (_r: string, from: string, to: string) => (moves.push(`${from}->${to}`), true),
       },
-      db: { admin: { query: async (s: string) => (calls.push(`sql ${s.slice(0, 20)}`), { rows: [], rowCount: 0 }) } },
+      // these rows still have their project database (the case with nothing left is in teardown-storage.test.ts)
+      db: { admin: { query: async (s: string) => (calls.push(`sql ${s.slice(0, 20)}`), { rows: [], rowCount: s.startsWith('SELECT 1 FROM pg_database') ? 1 : 0 }) } },
       docker: { listProjectContainers: async () => [], remove: async () => undefined },
       caddy: { routeIds: async () => [], removeRoute: async () => undefined },
       storage: {
@@ -187,6 +193,7 @@ describe('reconcile teardown of CREATING / FAILED / DELETING rows', () => {
       realtime: { available: async () => false },
       pooler: { enabled: false, available: async () => false },
       functionsStore: { listProjects: async () => [], removeProject: async () => undefined },
+      storageFiles: { listProjects: async () => [], removeProject: async () => undefined },
     };
     return { p: new Provisioner(deps as never), calls, moves, removed };
   }

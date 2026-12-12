@@ -8,8 +8,8 @@ export interface ContainerSpec {
   network: string;
   memoryBytes: number;
   cmd?: string[];
-  // name:ip entries for the container's /etc/hosts ("host-gateway" is Docker's alias for the host)
-  extraHosts?: string[];
+  // "container:alias" DNS names that only this container resolves, on its network
+  links?: string[];
   // a sub-directory of a named volume, mounted read-only
   volumeMounts?: { volume: string; subpath: string; target: string }[];
   // content the container loads from outside its definition (the functions router); part of the spec stamp, not of the container
@@ -88,7 +88,6 @@ export class Docker {
       ...(spec.cmd ? { Cmd: spec.cmd } : {}),
       Labels: spec.labels,
       HostConfig: {
-        ...(spec.extraHosts ? { ExtraHosts: spec.extraHosts } : {}),
         ...(spec.volumeMounts
           ? { Mounts: spec.volumeMounts.map((m) => ({ Type: 'volume', Source: m.volume, Target: m.target, ReadOnly: true, VolumeOptions: { Subpath: m.subpath } })) }
           : {}),
@@ -100,7 +99,7 @@ export class Docker {
         SecurityOpt: ['no-new-privileges:true'],
         CapDrop: ['ALL'],
       },
-      NetworkingConfig: { EndpointsConfig: { [spec.network]: { Aliases: [spec.name] } } },
+      NetworkingConfig: { EndpointsConfig: { [spec.network]: { Aliases: [spec.name], ...(spec.links ? { Links: spec.links } : {}) } } },
     });
     if (res.status !== 201) throw new Error(`creating container ${spec.name} failed (${res.status}): ${res.body.slice(0, 300)}`);
   }

@@ -400,6 +400,7 @@ describe('F2: a failed pause or resume settles in a stable status', () => {
       realtime: { available: async () => false },
       pooler: { enabled: false, available: async () => false },
       functionsStore: { listProjects: async () => [] },
+      storageFiles: { listProjects: async () => [] },
     };
     return { p: new Provisioner(deps as never), row };
   }

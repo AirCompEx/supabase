@@ -14,6 +14,7 @@ import type { FunctionsStore } from './functions.js';
 import type { PoolerAdmin } from './pooler.js';
 import type { RealtimeAdmin } from './realtime.js';
 import type { StorageAdmin } from './storage.js';
+import type { StorageFiles } from './storage-files.js';
 
 export interface CreateInput {
   name: string;
@@ -25,6 +26,11 @@ export interface CreateInput {
 export class ValidationError extends Error {}
 export class ConflictError extends Error {}
 export class NotFoundError extends Error {}
+// Supavisor still holds the project's tenant: the pause is not complete and must not be reported as PAUSED (nor rolled back)
+export class PoolerRemovalPending extends Error {}
+
+// the template migration's throwaway Realtime tenant (4 letters: never a project ref)
+const TEMPLATE_TENANT = 'tmpl';
 
 export interface Deps {
   cfg: Config;
@@ -33,6 +39,7 @@ export interface Deps {
   docker: Docker;
   caddy: CaddyAdmin;
   storage: StorageAdmin;
+  storageFiles: StorageFiles;
   realtime: RealtimeAdmin;
   pooler: PoolerAdmin;
   functionsStore: FunctionsStore;
@@ -235,7 +242,8 @@ export class Provisioner {
     try {
       await this.stopRuntime(row);
     } catch (err) {
-      await this.settleBack(ref, 'PAUSING', 'ACTIVE', (r) => this.ensureRuntime(r, this.deps.registry.secretsOf(r)));
+      // route and containers are already down; going back to ACTIVE would reopen them. The row stays PAUSING and recoverStuck retries.
+      if (!(err instanceof PoolerRemovalPending)) await this.settleBack(ref, 'PAUSING', 'ACTIVE', (r) => this.ensureRuntime(r, this.deps.registry.secretsOf(r)));
       throw err;
     }
     await this.retried(`completing pause of ${ref}`, () => this.deps.registry.setStatusIf(ref, 'PAUSING', 'PAUSED'));
@@ -266,21 +274,30 @@ export class Provisioner {
   // ---- idempotent steps ----
 
   // Spec 5.3 steps 2-5, safe to call again for a project that is partly or fully built.
-  async ensureRuntime(row: ProjectRow, secrets: ProjectSecrets): Promise<void> {
+  // waitForServices false (startup): a shared service that is down is not waited for and does not stop the other steps; the call
+  // fails at the end and the startup retry completes it, so one missing service never delays the other projects.
+  async ensureRuntime(row: ProjectRow, secrets: ProjectSecrets, opts: { waitForServices?: boolean } = {}): Promise<void> {
+    const wait = opts.waitForServices ?? true;
     await this.ensureDatabase(row, secrets);
     await this.ensureContainers(row, secrets);
-    if (row.storage !== 'off') await this.ensureStorageTenant(row, secrets);
-    if (row.realtime !== 'off') await this.ensureRealtimeTenant(row, secrets);
-    if (row.pooler !== 'off') await this.ensurePoolerTenant(row);
+    const missing: string[] = [];
+    const shared = async (what: string, step: () => Promise<void>): Promise<void> => {
+      if (wait) return step();
+      await step().catch((e: unknown) => void missing.push(`${what}: ${e instanceof Error ? e.message : String(e)}`));
+    };
+    if (row.storage !== 'off') await shared('storage', () => this.ensureStorageTenant(row, secrets, wait));
+    if (row.realtime !== 'off') await shared('realtime', () => this.ensureRealtimeTenant(row, secrets));
+    if (row.pooler !== 'off') await shared('pooler', () => this.ensurePoolerTenant(row, wait));
     await this.deps.caddy.upsertRoute(activeRoute(this.target(row)));
+    if (missing.length > 0) throw new Error(`not complete (${missing.join('; ')})`);
   }
 
   private serverVersion?: string;
 
   // One Supavisor tenant per project, external_id = ref; clients log in as <pool_ref role>.<ref> (spec 5.5, README).
-  async ensurePoolerTenant(row: ProjectRow): Promise<void> {
+  async ensurePoolerTenant(row: ProjectRow, wait = true): Promise<void> {
     const { pooler, db, cfg } = this.deps;
-    for (let i = 0; i < 60 && !(await pooler.available()); i++) await sleep(2000);
+    for (let i = 0; wait && i < 60 && !(await pooler.available()); i++) await sleep(2000);
     if (!(await pooler.available())) throw new Error('pooler (supavisor) is not reachable');
     if (!this.serverVersion) {
       const v = await db.admin.query<{ server_version: string }>('SHOW server_version');
@@ -297,8 +314,7 @@ export class Provisioner {
     const ref = row.ref;
     const database = dbName(ref);
     const admin = this.deps.db.admin;
-    const have = await admin.query('SELECT 1 FROM pg_database WHERE datname = $1', [database]);
-    if (have.rowCount === 0) {
+    if (!(await this.databaseExists(ref))) {
       await this.templateLock.run(async () => {
         if (row.realtime !== 'off') await this.ensureRealtimeTemplate();
         for (let attempt = 1; ; attempt++) {
@@ -387,8 +403,9 @@ export class Provisioner {
     }
   }
 
-  async ensureStorageTenant(row: ProjectRow, secrets: ProjectSecrets): Promise<void> {
-    for (let i = 0; i < 30 && !(await this.deps.storage.available()); i++) await sleep(2000);
+  async ensureStorageTenant(row: ProjectRow, secrets: ProjectSecrets, wait = true): Promise<void> {
+    for (let i = 0; wait && i < 30 && !(await this.deps.storage.available()); i++) await sleep(2000);
+    if (!wait && !(await this.deps.storage.available())) throw new Error('storage service is not reachable');
     const url = `postgres://stor_${row.ref}:${encodeURIComponent(secrets.passwords.stor)}@db:5432/${dbName(row.ref)}`;
     await this.deps.storage.registerTenant({ ref: row.ref, anonKey: secrets.anon_key, serviceKey: secrets.service_role_key, jwtSecret: secrets.jwt_secret, databaseUrl: url });
   }
@@ -404,7 +421,7 @@ export class Provisioner {
     for (let i = 0; i < 60 && !(await realtime.available()); i++) await sleep(2000);
     if (!(await realtime.available())) throw new Error('realtime service is not reachable; cannot pre-migrate the template');
 
-    const tenant = { ref: 'tmpl', jwtSecret: randomHex(32), dbName: 'multibase_template', dbUser: 'supabase_admin', dbPassword: this.deps.cfg.superuserPassword };
+    const tenant = { ref: TEMPLATE_TENANT, jwtSecret: randomHex(32), dbName: 'multibase_template', dbUser: 'supabase_admin', dbPassword: this.deps.cfg.superuserPassword };
     await db.admin.query('ALTER DATABASE multibase_template WITH ALLOW_CONNECTIONS true');
     try {
       await realtime.deleteTenant(tenant.ref);
@@ -427,6 +444,52 @@ export class Provisioner {
       await db.admin.query('ALTER DATABASE multibase_template WITH ALLOW_CONNECTIONS false');
     }
     await db.admin.query(`COMMENT ON DATABASE multibase_template IS ${lit(marker)}`);
+  }
+
+  // A crash inside ensureRealtimeTemplate skips its cleanup: the template stays open, and the tenant holding the superuser
+  // password stays registered. Run at startup, before any project database is copied from the template.
+  async recoverRealtimeTemplate(): Promise<void> {
+    const { db, cfg, realtime } = this.deps;
+    await this.templateLock.run(async () => {
+      await db.admin.query('ALTER DATABASE multibase_template WITH ALLOW_CONNECTIONS false');
+      await db.admin.query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'multibase_template'");
+      if (!(await this.tenantRecorded('postgres', '_realtime.tenants', TEMPLATE_TENANT))) return;
+      log('removing the temporary tenant an interrupted template migration left behind');
+      // at stack boot Realtime starts after the control plane: with no API to ask, its stored row is removed directly
+      if (cfg.realtimeEnabled && (await realtime.available())) await realtime.deleteTenant(TEMPLATE_TENANT);
+      else await this.forgetRealtimeTenant(TEMPLATE_TENANT);
+    });
+  }
+
+  // whether a shared service's own metadata holds a tenant (the table is missing until that service first ran)
+  private async tenantRecorded(database: string, table: '_realtime.tenants' | '_supavisor.tenants', ref: string): Promise<boolean> {
+    return this.deps.db.asAdmin(database, async (c) => {
+      if (!(await c.query<{ ok: boolean }>('SELECT to_regclass($1) IS NOT NULL AS ok', [table])).rows[0]?.ok) return false;
+      return ((await c.query(`SELECT 1 FROM ${table} WHERE external_id = $1`, [ref])).rowCount ?? 0) > 0;
+    });
+  }
+
+  private async forgetRealtimeTenant(ref: string): Promise<void> {
+    // its extension rows (the stored database credentials) go with it: the foreign key cascades
+    await this.deps.db.asAdmin('postgres', (c) => c.query('DELETE FROM _realtime.tenants WHERE external_id = $1', [ref]));
+  }
+
+  // Returns only once the tenant (JWT secret, database credentials) is gone: the API took the delete, or nothing is recorded.
+  // With Realtime switched off there is no API and no process holding it, so the row is deleted directly.
+  private async removeRealtimeTenant(ref: string): Promise<void> {
+    const { cfg, realtime } = this.deps;
+    if (cfg.realtimeEnabled && (await realtime.available())) return realtime.deleteTenant(ref);
+    if (!(await this.tenantRecorded('postgres', '_realtime.tenants', ref))) return;
+    if (cfg.realtimeEnabled) throw new Error(`realtime is unavailable and still holds the tenant of ${ref}; will retry`);
+    await this.forgetRealtimeTenant(ref);
+  }
+
+  // Same rule for Supavisor, through which a tenant keeps the project database reachable.
+  private async removePoolerTenant(ref: string): Promise<void> {
+    const { pooler } = this.deps;
+    if (!pooler.enabled) return;
+    if (await pooler.available()) return pooler.deleteTenant(ref);
+    if (await this.tenantRecorded('_supabase', '_supavisor.tenants', ref)) throw new PoolerRemovalPending(`pooler is unavailable and still holds the tenant of ${ref}; will retry`);
   }
 
   private realtimeTenant(row: ProjectRow, secrets: ProjectSecrets) {
@@ -468,7 +531,7 @@ export class Provisioner {
     await this.deps.docker.stop(restName(row.ref));
     await this.deps.docker.stop(functionsName(row.ref));
     // a paused project is unreachable through the pooler too; resume registers the tenant again
-    if (this.deps.pooler.enabled && (await this.deps.pooler.available())) await this.deps.pooler.deleteTenant(row.ref);
+    await this.removePoolerTenant(row.ref);
   }
 
   async waitHealthy(row: ProjectRow, secrets: ProjectSecrets, timeoutMs: number): Promise<void> {
@@ -498,25 +561,35 @@ export class Provisioner {
     await this.deps.functionsStore.removeProject(row.ref);
     const keepData = (what: string): void =>
       console.error(`[provision] [LOUD] ${row.ref}: could not purge Storage objects (${what}); keeping the Storage tenant and database, a delete of the project (or the next control-plane start) retries the purge`);
-    if (row.storage !== 'off' && (await this.deps.storage.available())) {
-      // hasTenant throws on an indeterminate answer (a 5xx, a proxy page): the teardown stops here, the project stays DELETING and the
-      // delete is retried, instead of treating "could not ask" as "no tenant" and dropping the database under the object files
-      if (opts.purgeObjects && secrets) {
+    if (row.storage !== 'off') {
+      const up = await this.deps.storage.available();
+      if (opts.purgeObjects) {
         try {
-          if (await this.deps.storage.hasTenant(row.ref)) await this.deps.storage.purgeObjects(row.ref, secrets.service_role_key);
+          if (!up) throw new Error('storage service unavailable; cannot purge objects, will retry');
+          // hasTenant throws on an indeterminate answer (a 5xx, a proxy page): the teardown stops here, the project stays DELETING and the
+          // delete is retried, instead of treating "could not ask" as "no tenant" and dropping the database under the object files
+          if (secrets && (await this.deps.storage.hasTenant(row.ref))) await this.deps.storage.purgeObjects(row.ref, secrets.service_role_key);
         } catch (e) {
-          if (!opts.bestEffort) throw e;
-          return keepData(e instanceof Error ? e.message : String(e));
+          // Objects are reached through the project database, and the tenant is deleted before the database is dropped: with no database
+          // (a failed create that was already cleaned up) there is nothing to keep, so the rest of the teardown runs
+          if (await this.databaseExists(row.ref)) {
+            if (!opts.bestEffort) throw e;
+            return keepData(e instanceof Error ? e.message : String(e));
+          }
         }
       }
-      await this.deps.storage.deleteTenant(row.ref);
-    } else if (row.storage !== 'off' && opts.purgeObjects) {
-      if (!opts.bestEffort) throw new Error('storage service unavailable; cannot purge objects, will retry');
-      return keepData('storage service unavailable');
+      if (up) await this.deps.storage.deleteTenant(row.ref);
+      // only reached when nothing is left to purge through the API: what it never removes (upload sidecars and parts) goes too
+      await this.deps.storageFiles.removeProject(row.ref);
     }
-    if (row.realtime !== 'off' && (await this.deps.realtime.available())) await this.deps.realtime.deleteTenant(row.ref);
-    if (row.pooler !== 'off' && (await this.deps.pooler.available())) await this.deps.pooler.deleteTenant(row.ref);
+    // both throw while the service still holds the tenant: the database and the row stay, and the delete is retried
+    if (row.realtime !== 'off') await this.removeRealtimeTenant(row.ref);
+    if (row.pooler !== 'off') await this.removePoolerTenant(row.ref);
     await this.dropDatabaseAndRoles(row.ref);
+  }
+
+  private async databaseExists(ref: string): Promise<boolean> {
+    return ((await this.deps.db.admin.query('SELECT 1 FROM pg_database WHERE datname = $1', [dbName(ref)])).rowCount ?? 0) > 0;
   }
 
   async dropDatabaseAndRoles(ref: string): Promise<void> {
@@ -537,7 +610,7 @@ export class Provisioner {
 
   // Resources with no registry row (spec 5.3 reconcile): nothing to purge objects with, the registry is gone.
   // The runtime (route, containers, pooler and Realtime tenants: all rebuilt from a registry row) always goes. The DATA (functions
-  // source, Storage tenant, database and roles) goes only with purgeData: an orphan can be a live project that a restored, older
+  // source, Storage tenant and files, database and roles) goes only with purgeData: an orphan can be a live project that a restored, older
   // registry does not know, and its data is then the only copy (reconcile passes purgeData = MULTIBASE_RECONCILE_PRUNE=1).
   async removeOrphan(ref: string, opts: { purgeData: boolean }): Promise<void> {
     await this.deps.caddy.removeRoute(ref);
@@ -549,6 +622,7 @@ export class Provisioner {
     if (!opts.purgeData) return;
     await this.deps.functionsStore.removeProject(ref);
     if (await this.deps.storage.available()) await this.deps.storage.deleteTenant(ref);
+    await this.deps.storageFiles.removeProject(ref);
     await this.dropDatabaseAndRoles(ref);
   }
 }

@@ -80,9 +80,10 @@ export function functionsSpec(cfg: Config, ref: string, s: ProjectSecrets, route
     // multibase.router: informational (tests and `docker inspect` can see which router the container loaded); the stamp carries the decision
     labels: { 'multibase.project': ref, 'multibase.service': 'functions', ...(routerHash ? { 'multibase.router': routerHash } : {}) },
     cmd: ['start', '--main-service', '/home/deno/functions/main', '-p', '9000', '--user-worker-request-idle-timeout', '150000'],
-    // the project's public URL must work from inside the container: *.localhost would resolve to the container itself,
-    // so the name points at the host, where Caddy publishes port 80
-    extraHosts: [`${host}:host-gateway`],
+    // The project's public URL must work from inside the container. A link gives this container alone a DNS alias for the gateway on
+    // multibase-apps, looked up by name at each query, so it follows a recreated Caddy without a fixed address or subnet. The host's
+    // published port would not do: it listens on loopback only, which a Linux engine does not reach through host-gateway.
+    links: [`${cfg.gatewayContainer}:${host}`],
     volumeMounts: [{ volume: cfg.functionsVolume, subpath: ref, target: '/home/deno/functions' }],
     env: [
       'VERIFY_JWT=true',
@@ -110,4 +111,4 @@ export const INSTALL_LABEL = 'multibase.install';
 
 // fingerprint of everything that defines a container, so reconcile can tell when an upgrade changed it
 export const specStamp = (spec: ContainerSpec): string =>
-  createHash('sha256').update(JSON.stringify([spec.image, spec.env, spec.cmd, spec.extraHosts, spec.volumeMounts, spec.memoryBytes, spec.network, ...(spec.stampExtra === undefined ? [] : [spec.stampExtra])])).digest('hex').slice(0, 16);
+  createHash('sha256').update(JSON.stringify([spec.image, spec.env, spec.cmd, spec.links, spec.volumeMounts, spec.memoryBytes, spec.network, ...(spec.stampExtra === undefined ? [] : [spec.stampExtra])])).digest('hex').slice(0, 16);

@@ -30,6 +30,10 @@ export interface Config {
   functionsImage: string;
   functionsVolume: string;
   functionsDir: string;
+  // the Storage volume as this process sees it
+  storageDir: string;
+  // the Caddy container, which functions containers resolve their own project host to
+  gatewayContainer: string;
 }
 
 function required(env: NodeJS.ProcessEnv, name: string): string {
@@ -81,5 +85,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     functionsImage: env['FUNCTIONS_IMAGE'] ?? 'public.ecr.aws/supabase/edge-runtime:v1.79.1',
     functionsVolume: env['FUNCTIONS_VOLUME'] ?? 'multibase_functions-data',
     functionsDir: env['FUNCTIONS_DIR'] ?? '/functions-data',
+    storageDir: env['STORAGE_DIR'] ?? '/storage-data',
+    gatewayContainer: env['GATEWAY_CONTAINER'] ?? 'multibase-caddy-1',
   };
 }

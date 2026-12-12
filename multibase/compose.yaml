@@ -106,11 +106,16 @@ services:
       REALTIME_ENABLED: ${REALTIME_ENABLED:-0}
       REALTIME_API_JWT_SECRET: ${REALTIME_API_JWT_SECRET:-}
       SUPAVISOR_API_JWT_SECRET: ${SUPAVISOR_API_JWT_SECRET:-}
+      GATEWAY_CONTAINER: ${COMPOSE_PROJECT_NAME:-multibase}-caddy-1
+      # project function containers mount this volume by name: under another project name (a restored copy) it must be that project's
+      FUNCTIONS_VOLUME: ${COMPOSE_PROJECT_NAME:-multibase}_functions-data
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - caddy-admin:/run/caddy-admin
       - ./ui:/app/ui:ro
       - functions-data:/functions-data
+      # to remove what the Storage API leaves on disk (controlplane/src/storage-files.ts)
+      - storage-data:/storage-data
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 5s

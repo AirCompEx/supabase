@@ -67,6 +67,8 @@ function fakeWorld(opts: { stubborn?: boolean; remain?: string[] } = {}) {
   return { objects, queries, logins, db, storage, deleted };
 }
 
+const storageFiles = { removeStaleSidecars: vi.fn(async (r: string) => (events.push(`sidecars ${r}`), 0)) } as never;
+
 beforeEach(() => {
   events.length = 0;
   gotrue = () => ({ status: 200, body: '{}' });
@@ -75,7 +77,7 @@ beforeEach(() => {
 describe('eraseUser', () => {
   it('A1: an upper-case uuid is normalised: the lower-case objects are found, every SQL parameter and the GoTrue path are lower case', async () => {
     const w = fakeWorld();
-    const res = await eraseUser({ cfg, db: w.db as never, storage: w.storage as never }, row(), secrets, upper);
+    const res = await eraseUser({ cfg, db: w.db as never, storage: w.storage as never, storageFiles }, row(), secrets, upper);
     expect(res.storage_objects).toBe(1);
     expect(w.deleted).toEqual([['a.txt']]);
     expect(w.objects).toEqual([]);
@@ -90,7 +92,7 @@ describe('eraseUser', () => {
       w.objects.push({ bucket_id: 'docs', name: 'late.txt', owner: lower }); // uploaded while the account was being deleted
       return { status: 200, body: '{}' };
     };
-    const res = await eraseUser({ cfg, db: w.db as never, storage: w.storage as never }, row(), secrets, lower);
+    const res = await eraseUser({ cfg, db: w.db as never, storage: w.storage as never, storageFiles }, row(), secrets, lower);
     expect(w.deleted).toEqual([['a.txt'], ['late.txt']]);
     expect(w.objects).toEqual([]);
     expect(res.storage_objects).toBe(2);
@@ -100,18 +102,18 @@ describe('eraseUser', () => {
 
   it('A3: an object that survives the second pass fails the call, after the account is gone', async () => {
     const w = fakeWorld({ stubborn: true });
-    await expect(eraseUser({ cfg, db: w.db as never, storage: w.storage as never }, row(), secrets, lower)).rejects.toThrow(/storage objects of the user remain/);
+    await expect(eraseUser({ cfg, db: w.db as never, storage: w.storage as never, storageFiles }, row(), secrets, lower)).rejects.toThrow(/storage objects of the user remain/);
   });
 
   it('A3: with Storage off there is no Storage pass at all', async () => {
     const w = fakeWorld();
-    await eraseUser({ cfg, db: w.db as never, storage: w.storage as never }, row({ storage: 'off' }), secrets, lower);
+    await eraseUser({ cfg, db: w.db as never, storage: w.storage as never, storageFiles }, row({ storage: 'off' }), secrets, lower);
     expect(w.queries.some((q) => q.sql.includes('storage.objects'))).toBe(false);
   });
 
   it('A4: rows of a table whose FK to auth.users is ON DELETE SET NULL (auth.scim_users) are deleted BEFORE GoTrue deletes the user', async () => {
     const w = fakeWorld();
-    const res = await eraseUser({ cfg, db: w.db as never, storage: w.storage as never }, row({ storage: 'off' }), secrets, lower);
+    const res = await eraseUser({ cfg, db: w.db as never, storage: w.storage as never, storageFiles }, row({ storage: 'off' }), secrets, lower);
     const before = events.indexOf('delete "scim_users"');
     const gone = events.findIndex((e) => e.startsWith('gotrue DELETE'));
     expect(before).toBeGreaterThanOrEqual(0);
@@ -125,15 +127,27 @@ describe('eraseUser', () => {
   it('a GoTrue failure is reported (and 404, an already deleted user, is not one)', async () => {
     gotrue = () => ({ status: 500, body: 'boom' });
     const w = fakeWorld();
-    await expect(eraseUser({ cfg, db: w.db as never, storage: w.storage as never }, row({ storage: 'off' }), secrets, lower)).rejects.toThrow(/GoTrue delete user failed \(500\)/);
+    await expect(eraseUser({ cfg, db: w.db as never, storage: w.storage as never, storageFiles }, row({ storage: 'off' }), secrets, lower)).rejects.toThrow(/GoTrue delete user failed \(500\)/);
     gotrue = () => ({ status: 404, body: '{}' });
-    const res = await eraseUser({ cfg, db: fakeWorld().db as never, storage: w.storage as never }, row({ storage: 'off' }), secrets, lower);
+    const res = await eraseUser({ cfg, db: fakeWorld().db as never, storage: w.storage as never, storageFiles }, row({ storage: 'off' }), secrets, lower);
     expect(res.auth_user_deleted).toBe(false);
   });
 });
 
+describe('Storage upload sidecars', () => {
+  it('are swept once, after the GoTrue delete, and not for a project without Storage', async () => {
+    const w = fakeWorld();
+    await eraseUser({ cfg, db: w.db as never, storage: w.storage as never, storageFiles }, row(), secrets, lower);
+    expect(events.filter((e) => e.startsWith('sidecars'))).toEqual([`sidecars ${ref}`]);
+    expect(events.indexOf(`sidecars ${ref}`)).toBeGreaterThan(events.findIndex((e) => e.startsWith('gotrue')));
+    events.length = 0;
+    await eraseUser({ cfg, db: fakeWorld().db as never, storage: w.storage as never, storageFiles }, row({ storage: 'off' }), secrets, lower);
+    expect(events.filter((e) => e.startsWith('sidecars'))).toEqual([]);
+  });
+});
+
 describe('erasure never runs on a superuser session: the tables carry the project owner\'s triggers', () => {
-  const run = (w: ReturnType<typeof fakeWorld>, over: Partial<ProjectRow> = {}) => eraseUser({ cfg, db: w.db as never, storage: w.storage as never }, row(over), secrets, lower);
+  const run = (w: ReturnType<typeof fakeWorld>, over: Partial<ProjectRow> = {}) => eraseUser({ cfg, db: w.db as never, storage: w.storage as never, storageFiles }, row(over), secrets, lower);
 
   it('logs in as auth_<ref> for auth.* and stor_<ref> for storage.objects, with their own passwords; asAdmin is never called', async () => {
     const w = fakeWorld();
@@ -163,7 +177,7 @@ describe('DELETE /api/projects/:ref/users/:userId', () => {
     const w = fakeWorld();
     let reads = 0;
     const p = {
-      deps: { cfg, db: w.db, storage: w.storage, registry: { secretsOf: () => secrets }, health: {} },
+      deps: { cfg, db: w.db, storage: w.storage, registry: { secretsOf: () => secrets }, health: {}, storageFiles },
       require: async () => row({ status: (rows[Math.min(reads++, rows.length - 1)]!.status as ProjectRow['status']) }),
       locked: <T>(_r: string, fn: () => Promise<T>) => fn(),
     };

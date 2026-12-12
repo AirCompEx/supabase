@@ -191,7 +191,7 @@ export async function buildServer(p: Provisioner): Promise<FastifyInstance> {
         return p.locked(ref, async () => {
           const row = await p.require(ref);
           if (row.status !== 'ACTIVE') throw notActive(row);
-          return eraseUser({ cfg, db: p.deps.db, storage: p.deps.storage }, row, registry.secretsOf(row), userId);
+          return eraseUser({ cfg, db: p.deps.db, storage: p.deps.storage, storageFiles: p.deps.storageFiles }, row, registry.secretsOf(row), userId);
         });
       });
     },

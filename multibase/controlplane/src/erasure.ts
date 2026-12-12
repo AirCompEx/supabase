@@ -8,6 +8,7 @@ import type { ProjectRow, Registry } from './registry.js';
 import { dbName } from './roles.js';
 import { ident } from './sql.js';
 import type { StorageAdmin } from './storage.js';
+import type { StorageFiles } from './storage-files.js';
 
 export interface ErasureResult {
   storage_objects: number;
@@ -55,7 +56,7 @@ function asService<T>(db: Db, ref: string, secrets: ProjectSecrets, service: 'au
 // pass (the user's JWT stays valid until it expires, so an upload can land between the first pass and the delete), rows GoTrue leaves.
 // A trigger can make a DELETE do nothing or put rows back, so every step ends by looking again and fails if the user's rows are there.
 export async function eraseUser(
-  deps: { cfg: Config; db: Db; storage: StorageAdmin },
+  deps: { cfg: Config; db: Db; storage: StorageAdmin; storageFiles: StorageFiles },
   row: ProjectRow,
   secrets: ProjectSecrets,
   rawUserId: string,
@@ -105,8 +106,12 @@ export async function eraseUser(
   });
   if (res.status !== 200 && res.status !== 404) throw new Error(`GoTrue delete user failed (${res.status}): ${res.body.slice(0, 200)}`);
 
-  // objects uploaded with the still-valid JWT since the first pass
-  if (row.storage !== 'off') storageObjects += await purgeObjects();
+  if (row.storage !== 'off') {
+    // objects uploaded with the still-valid JWT since the first pass
+    storageObjects += await purgeObjects();
+    // Storage keeps a resumable upload's sidecar (object name, type) after the object is gone, whoever deleted it
+    await deps.storageFiles.removeStaleSidecars(row.ref);
+  }
 
   authRows += await asAuth(async (c) => {
     let n = 0;

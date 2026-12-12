@@ -143,6 +143,7 @@ describe('dash_<ref> for existing projects', () => {
         storage: { available: async () => false },
         pooler: { enabled: false },
         functionsStore: { listProjects: async () => [] },
+        storageFiles: { listProjects: async () => [] },
       },
       locked: <T>(_r: string, fn: () => Promise<T>) => fn(),
       ensureDatabase,

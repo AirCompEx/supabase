@@ -9,23 +9,28 @@ const log = (msg: string): void => console.log(`[reconcile] ${msg}`);
 // Waits before the 2nd, 3rd and 4th attempt of the startup reconcile; the last value repeats for every attempt after that.
 export const RECONCILE_RETRY_MS: readonly number[] = [5_000, 15_000, 60_000];
 
+export interface RetryOptions {
+  delaysMs?: readonly number[];
+  sleep?: (ms: number) => Promise<void>;
+}
+
+const timer = (ms: number): Promise<void> => new Promise<void>((r) => setTimeout(r, ms));
+const delayAfter = (delays: readonly number[], attempt: number): number => delays[Math.min(attempt - 1, delays.length - 1)] ?? 60_000;
+
 // Runs the whole startup reconcile until one run returns without throwing (a thrown run is a transient failure of the registry, Docker,
-// Caddy or a listing: per-project failures are caught inside reconcile and retried by the periodic repair). Strictly sequential: the
-// next attempt starts only after the previous one ended and its wait elapsed, so two runs never overlap. The caller does not await it
-// before serving. Returns the number of attempts it took.
-export async function reconcileUntilDone(
-  run: () => Promise<void>,
-  opts: { delaysMs?: readonly number[]; sleep?: (ms: number) => Promise<void> } = {},
-): Promise<number> {
+// Caddy or a listing: per-project failures are caught inside reconcile, which retries each of those on its own). Strictly sequential:
+// the next attempt starts only after the previous one ended and its wait elapsed, so two runs never overlap. The caller does not
+// await it before serving. Returns the number of attempts it took.
+export async function reconcileUntilDone(run: () => Promise<void>, opts: RetryOptions = {}): Promise<number> {
   const delays = opts.delaysMs ?? RECONCILE_RETRY_MS;
-  const wait = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const wait = opts.sleep ?? timer;
   for (let attempt = 1; ; attempt++) {
     try {
       await run();
       if (attempt > 1) log(`succeeded on attempt ${attempt}`);
       return attempt;
     } catch (err) {
-      const next = delays[Math.min(attempt - 1, delays.length - 1)] ?? 60_000;
+      const next = delayAfter(delays, attempt);
       console.error(`[reconcile] attempt ${attempt} failed, retrying in ${next / 1000} s: ${err instanceof Error ? err.stack : String(err)}`);
       await wait(next);
     }
@@ -37,8 +42,72 @@ const refOf =(s: string, re: RegExp): string | undefined => {
   return m?.[1] !== undefined && REF_RE.test(m[1]) ? m[1] : undefined;
 };
 
+// Brings one project to what its registry row says. Runs under the project lock; safe to repeat.
+async function reconcileProject(p: Provisioner, ref: string): Promise<void> {
+  const { registry } = p.deps;
+  let current = await registry.get(ref);
+  if (!current) return;
+  const secrets = await registry.backfillSecrets(current);
+  // projects made before the pooler existed get a shared tenant (their pool_ role is created by ensureRuntime)
+  if (current.pooler === 'off' && p.deps.pooler.enabled && (current.status === 'ACTIVE' || current.status === 'PAUSED')) {
+    await registry.setPooler(ref, 'shared');
+    current = { ...current, pooler: 'shared' };
+    log(`${ref} upgraded to pooler=shared`);
+  }
+  switch (current.status) {
+    case 'CREATING':
+      log(`${ref} was mid-create: rolling back`);
+      await p.teardown(current, secrets, { purgeObjects: true, bestEffort: true });
+      await registry.setStatusIf(ref, 'CREATING', 'FAILED');
+      break;
+    case 'FAILED':
+      await p.teardown(current, secrets, { purgeObjects: true, bestEffort: true });
+      break;
+    case 'DELETING':
+      log(`${ref} was mid-delete: finishing`);
+      await p.teardown(current, secrets, { purgeObjects: true });
+      await registry.remove(ref);
+      break;
+    // an interrupted pause/resume is finished by the same sequence the API runs, which settles in a stable status on failure too
+    case 'PAUSING':
+      log(`${ref} was mid-pause: finishing`);
+      await p.runPause(ref);
+      break;
+    case 'RESUMING':
+      log(`${ref} was mid-resume: finishing`);
+      await p.runResume(ref);
+      break;
+    case 'ACTIVE':
+      await p.ensureRuntime(current, secrets, { waitForServices: false });
+      break;
+    case 'PAUSED':
+      await p.ensureDatabase(current, secrets); // the dash_ and pool_ roles and pgbouncer CONNECT exist even while paused (Studio's SQL tools keep working)
+      await p.stopRuntime(current);
+      break;
+  }
+}
+
+// A project that failed to come up at startup is retried on its own, with the same backoff, until it succeeds: not awaited, so
+// neither the other projects nor the periodic timers wait for it.
+function retryProject(p: Provisioner, ref: string, opts: RetryOptions): void {
+  const delays = opts.delaysMs ?? RECONCILE_RETRY_MS;
+  const wait = opts.sleep ?? timer;
+  void (async () => {
+    for (let attempt = 1; ; attempt++) {
+      await wait(delayAfter(delays, attempt));
+      try {
+        await p.locked(ref, () => reconcileProject(p, ref));
+        log(`${ref} succeeded on retry ${attempt}`);
+        return;
+      } catch (e) {
+        console.error(`[reconcile] ${ref}: retry ${attempt} failed, next in ${delayAfter(delays, attempt + 1) / 1000} s: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
+  })();
+}
+
 // Registry wins (spec 5.3): anything running or stored without a registry row is removed, transient states are finished.
-export async function reconcile(p: Provisioner): Promise<void> {
+export async function reconcile(p: Provisioner, retry: RetryOptions = {}): Promise<void> {
   const { registry, db, docker, caddy, storage, cfg } = p.deps;
   const rows = await registry.list();
   const known = new Set(rows.map((r) => r.ref));
@@ -64,6 +133,7 @@ export async function reconcile(p: Provisioner): Promise<void> {
   if (cfg.realtimeEnabled && (await p.deps.realtime.available())) for (const id of await p.deps.realtime.listTenants()) if (REF_RE.test(id)) found.add(id);
 
   for (const ref of await p.deps.functionsStore.listProjects()) found.add(ref);
+  for (const ref of await p.deps.storageFiles.listProjects()) found.add(ref);
   if (p.deps.pooler.enabled && (await p.deps.pooler.available())) {
     for (const id of await poolerTenantIds(p)) found.add(id);
   }
@@ -90,53 +160,16 @@ export async function reconcile(p: Provisioner): Promise<void> {
 
   for (const row of rows) {
     await p
-      .locked(row.ref, async () => {
-        let current = await registry.get(row.ref);
-        if (!current) return;
-        const secrets = await registry.backfillSecrets(current);
-        // projects made before the pooler existed get a shared tenant (their pool_ role is created by ensureRuntime)
-        if (current.pooler === 'off' && p.deps.pooler.enabled && (current.status === 'ACTIVE' || current.status === 'PAUSED')) {
-          await registry.setPooler(row.ref, 'shared');
-          current = { ...current, pooler: 'shared' };
-          log(`${row.ref} upgraded to pooler=shared`);
-        }
-        switch (current.status) {
-          case 'CREATING':
-            log(`${row.ref} was mid-create: rolling back`);
-            await p.teardown(current, secrets, { purgeObjects: true, bestEffort: true });
-            await registry.setStatusIf(row.ref, 'CREATING', 'FAILED');
-            break;
-          case 'FAILED':
-            await p.teardown(current, secrets, { purgeObjects: true, bestEffort: true });
-            break;
-          case 'DELETING':
-            log(`${row.ref} was mid-delete: finishing`);
-            await p.teardown(current, secrets, { purgeObjects: true });
-            await registry.remove(row.ref);
-            break;
-          // an interrupted pause/resume is finished by the same sequence the API runs, which settles in a stable status on failure too
-          case 'PAUSING':
-            log(`${row.ref} was mid-pause: finishing`);
-            await p.runPause(row.ref);
-            break;
-          case 'RESUMING':
-            log(`${row.ref} was mid-resume: finishing`);
-            await p.runResume(row.ref);
-            break;
-          case 'ACTIVE':
-            await p.ensureRuntime(current, secrets);
-            break;
-          case 'PAUSED':
-            await p.ensureDatabase(current, secrets); // the dash_ and pool_ roles and pgbouncer CONNECT exist even while paused (Studio's SQL tools keep working)
-            await p.stopRuntime(current);
-            break;
-        }
-      })
-      .catch((e: unknown) => console.error(`[reconcile] ${row.ref}: ${e instanceof Error ? e.message : String(e)}`));
+      .locked(row.ref, () => reconcileProject(p, row.ref))
+      .catch((e: unknown) => {
+        console.error(`[reconcile] ${row.ref}: ${e instanceof Error ? e.message : String(e)}; retrying in the background`);
+        retryProject(p, row.ref, retry);
+      });
   }
 }
 
-// Periodic recovery of a row left in PAUSING/RESUMING (a transient registry error after the work was done, or an undo that failed):
+// Periodic recovery of a row left in PAUSING/RESUMING/DELETING (a transient registry error after the work was done, an undo that
+// failed, or a shared service that did not confirm a tenant removal):
 // the status is only changed by a sequence running under the project lock, so once the lock is ours and the row is still transitional
 // and not recently touched, no sequence owns it any more and it is run again. Every step is idempotent and failure-safe (settleBack).
 // Returns the refs it re-ran. `minAgeMs`: how long a row may sit in the status before this takes it (config stuckMinutes).
@@ -149,7 +182,7 @@ export async function recoverStuck(p: Provisioner, minAgeMs: number, now: () => 
   const { registry } = p.deps;
   const old = (r: { updated_at: Date }): boolean => now() - r.updated_at.getTime() >= minAgeMs;
   const rerun: string[] = [];
-  const candidates = (await registry.list()).filter((r) => (r.status === 'PAUSING' || r.status === 'RESUMING') && old(r));
+  const candidates = (await registry.list()).filter((r) => (r.status === 'PAUSING' || r.status === 'RESUMING' || r.status === 'DELETING') && old(r));
 
   const recoverOne = async (listed: (typeof candidates)[number]): Promise<void> => {
     const outcome = await p.tryLocked(listed.ref, async () => {
@@ -165,7 +198,7 @@ export async function recoverStuck(p: Provisioner, minAgeMs: number, now: () => 
       }
       log(`${row.ref} has been ${row.status} for over ${Math.round(minAgeMs / 1000)} s with nothing running: finishing`);
       rerun.push(row.ref);
-      await (row.status === 'PAUSING' ? p.runPause(row.ref) : p.runResume(row.ref));
+      await (row.status === 'PAUSING' ? p.runPause(row.ref) : row.status === 'RESUMING' ? p.runResume(row.ref) : p.runDelete(row.ref));
     });
     if (!outcome.ran) log(`${listed.ref} is busy (its lock is held); retrying on the next tick`);
   };

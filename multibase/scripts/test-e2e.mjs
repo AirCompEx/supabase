@@ -2,26 +2,17 @@
 // End-to-end test against the running stack (plain Node, no dependencies).
 // The control-plane API is called through `docker exec` into the controlplane container, so no secret is read or printed here;
 // the dashboard path (Caddy basic auth) is checked too when DASHBOARD_PASSWORD is set in the environment.
-import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { createHash, randomInt } from 'node:crypto';
+import { spawn, spawnSync } from 'node:child_process';
+import { createHash, randomBytes, randomInt } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { installId, selectInstallContainers } from './install-containers.mjs';
+import { api, containerOf, docker, eq, inCp, must, nameOf, psql, sleep, tusUpload, waitFor } from './stack.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const results = [];
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-function docker(args, input) {
-  const r = spawnSync('docker', args, { encoding: 'utf8', input, maxBuffer: 64 * 1024 * 1024 });
-  return { code: r.status, out: (r.stdout ?? '').trim(), err: (r.stderr ?? '').trim() };
-}
-const containerOf = (service) =>
-  execFileSync('docker', ['ps', '-q', '--filter', `label=com.docker.compose.service=${service}`, '--filter', 'label=com.docker.compose.project=multibase'], { encoding: 'utf8' }).trim().split('\n')[0];
-
-const nameOf = (id) => (id ? docker(['inspect', '-f', '{{.Name}}', id]).out.replace(/^\//, '') : '');
 const RECOVERY = process.argv.includes('--recovery');
 // exit non-zero when any check was skipped (no DASHBOARD_PASSWORD, Realtime off, no --recovery): the run then proves less than it says
 const REQUIRE_FULL = process.argv.includes('--require-full');
@@ -33,34 +24,6 @@ if (!CP || !DB || !STORAGE) {
   process.exit(2);
 }
 
-const CP_SCRIPT = `
-const [m, p, b, ct] = process.argv.slice(1);
-fetch('http://127.0.0.1:8080' + p, { method: m, headers: { authorization: 'Bearer ' + process.env.CONTROLPLANE_TOKEN, 'content-type': ct || 'application/json' }, body: b || undefined })
-  .then(async (r) => { console.log(JSON.stringify({ status: r.status, body: await r.text() })); });`;
-
-// rawBody: a string sent as is with that content type (function source); otherwise body is JSON
-function api(method, path, body, rawType) {
-  const r = docker(['exec', CP, 'node', '-e', CP_SCRIPT, method, path, rawType ? body : body ? JSON.stringify(body) : '', rawType ?? ''], undefined);
-  if (r.code !== 0) throw new Error(`api call failed: ${r.err.slice(0, 200)}`);
-  const parsed = JSON.parse(r.out);
-  let json;
-  try { json = JSON.parse(parsed.body); } catch { json = undefined; }
-  return { status: parsed.status, json };
-}
-
-// code run inside the controlplane container, so it can reach the control network (storage admin port, Caddy admin socket)
-function inCp(code) {
-  const r = docker(['exec', CP, 'node', '-e', code]);
-  if (r.code !== 0) throw new Error(r.err.slice(0, 300));
-  return r.out;
-}
-
-function psql(db, sql) {
-  const r = docker(['exec', DB, 'psql', '-U', 'supabase_admin', '-h', '127.0.0.1', '-d', db, '-Atqc', sql]);
-  if (r.code !== 0) throw new Error(`psql: ${r.err.slice(0, 300)}`);
-  return r.out;
-}
-
 async function http(url, { method = 'GET', headers = {}, body } = {}) {
   const res = await fetch(url, { method, headers, body: body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body), redirect: 'manual' });
   const text = await res.text();
@@ -69,17 +32,6 @@ async function http(url, { method = 'GET', headers = {}, body } = {}) {
   return { status: res.status, text, json };
 }
 const jsonHeaders = (extra = {}) => ({ 'content-type': 'application/json', ...extra });
-
-async function waitFor(label, fn, timeoutMs = 180_000, everyMs = 2000) {
-  const end = Date.now() + timeoutMs;
-  let last;
-  while (Date.now() < end) {
-    last = await fn();
-    if (last) return last;
-    await sleep(everyMs);
-  }
-  throw new Error(`timed out waiting for ${label}`);
-}
 
 let STACK_BROKEN = false; // set when the recovery check could not bring the stack back: later checks are aborted, not run against nothing
 async function check(name, fn) {
@@ -95,8 +47,6 @@ async function check(name, fn) {
     results.push({ name, ok: false, detail: err instanceof Error ? err.message : String(err) });
   }
 }
-function must(cond, msg) { if (!cond) throw new Error(msg); }
-const eq = (got, want, what) => must(got === want, `${what}: expected ${want}, got ${got}`);
 const oneOf = (got, wants, what) => must(wants.includes(got), `${what}: expected ${wants.join('/')}, got ${got}`);
 
 const statusOf = (ref) => { const r = api('GET', `/api/projects/${ref}`); return r.status === 404 ? 'GONE' : r.json.status; };
@@ -132,6 +82,25 @@ function wsSession(ref, apikey, trigger, waitMs = 9000) {
     ws.onerror = () => seen.push('socket-error');
     ws.onclose = () => seen.push('closed');
     setTimeout(() => { try { ws.close(); } catch { /* already closed */ } resolve(seen); }, waitMs);
+  });
+}
+
+// The HTTP status Realtime answers the websocket upgrade with (101 accepted). The WebSocket object hides it, and a socket that
+// merely failed proves nothing about why.
+function wsUpgradeStatus(ref, apikey) {
+  return new Promise((resolve) => {
+    const req = httpRequest({
+      host: `${ref}.localhost`,
+      port: 80,
+      path: `/realtime/v1/websocket?apikey=${apikey}&vsn=1.0.0`,
+      headers: { connection: 'Upgrade', upgrade: 'websocket', 'sec-websocket-version': '13', 'sec-websocket-key': randomBytes(16).toString('base64') },
+      timeout: 10_000,
+    });
+    req.on('upgrade', (res, socket) => { socket.destroy(); resolve(res.statusCode); });
+    req.on('response', (res) => { res.resume(); resolve(res.statusCode); });
+    req.on('timeout', () => req.destroy(new Error('timeout')));
+    req.on('error', (e) => resolve(e.message));
+    req.end();
   });
 }
 
@@ -693,13 +662,20 @@ try {
       for (const s of secrets) must(!env.includes(s), `${name} environment holds a superuser/pgbouncer password`);
     }
   });
-  await check('network: a container on multibase-apps cannot reach caddy admin, controlplane, storage admin', async () => {
-    const run = (host, port) => docker(['run', '--rm', '--network', 'multibase-apps', 'caddy:2.11.9', 'sh', '-c', `nc -z -w 2 ${host} ${port} && echo OPEN || echo CLOSED`]).out;
+  await check('network: a container on multibase-apps cannot reach caddy admin, controlplane, storage, meta, realtime, supavisor admin', async () => {
+    const run = (network, host, port) => docker(['run', '--rm', '--network', network, 'caddy:2.11.9', 'sh', '-c', `nc -z -w 2 ${host} ${port} && echo OPEN || echo CLOSED`]).out;
     // positive controls first: the probe itself must be able to say OPEN
-    eq(run('caddy', 80), 'OPEN', 'control: caddy:80 from multibase-apps');
-    eq(run('db', 5432), 'OPEN', 'control: db:5432 from multibase-apps');
-    const probes = { 'controlplane:8080': run('controlplane', 8080), 'storage:5001': run('storage', 5001), 'storage:5000': run('storage', 5000), 'caddy:2019': run('caddy', 2019) };
-    for (const [k, v] of Object.entries(probes)) eq(v, 'CLOSED', `${k} from multibase-apps`);
+    eq(run('multibase-apps', 'caddy', 80), 'OPEN', 'control: caddy:80 from multibase-apps');
+    eq(run('multibase-apps', 'db', 5432), 'OPEN', 'control: db:5432 from multibase-apps');
+    const targets = [['controlplane', 8080], ['storage', 5001], ['storage', 5000], ['meta', 8080], ['supavisor', 4000], ...(REALTIME ? [['realtime', 4000]] : [])];
+    for (const [host, port] of targets) {
+      // from the control network each is open, so CLOSED below is the network boundary and not a wrong name or port
+      eq(run('multibase-control', host, port), 'OPEN', `control: ${host}:${port} from multibase-control`);
+      eq(run('multibase-apps', host, port), 'CLOSED', `${host}:${port} from multibase-apps`);
+    }
+    // Caddy's admin API listens on a unix socket only, so there is no control for it
+    eq(run('multibase-apps', 'caddy', 2019), 'CLOSED', 'caddy:2019 from multibase-apps');
+    return `${targets.map(([h, p]) => `${h}:${p}`).join(', ')}: open from control, closed from apps`;
   });
 
   let objectFiles = 0;
@@ -715,6 +691,7 @@ try {
     eq(up.status, 200, `user upload (${up.text.slice(0, 120)})`);
     const owner = psql(`app_${A.ref}`, "select owner_id from storage.objects where bucket_id='docs'");
     eq(owner, A.userId, 'object owner_id');
+    await tusUpload(A.ref, A.token, 'docs', 'res.txt', 'resumable from user A');
     objectFiles = Number(docker(['exec', STORAGE, 'sh', '-c', `find /var/lib/storage -type f -path '*${A.ref}*' | wc -l`]).out);
     must(objectFiles >= 1, `no object file for ${A.ref} on the storage volume (layout changed?)`);
     return `${objectFiles} file(s) on disk`;
@@ -862,17 +839,23 @@ try {
   });
 
   // F4: one temp file name per function used to make parallel deploys fail or interleave
-  await check('functions: 8 concurrent deploys of one name all succeed, the served source is exactly one of them, no temp file is left', async () => {
-    const put = (i) => `fetch('http://127.0.0.1:8080/api/projects/${A.ref}/functions/race',{method:'PUT',headers:{authorization:'Bearer '+process.env.CONTROLPLANE_TOKEN,'content-type':'text/plain'},body:'Deno.serve(() => new Response("v${i}"));'.repeat(200)}).then(r=>r.status)`;
-    const statuses = JSON.parse(inCp(`Promise.all([${Array.from({ length: 8 }, (_, i) => put(i)).join(',')}]).then(s=>console.log(JSON.stringify(s)))`));
+  await check('functions: 8 concurrent deploys of one name all succeed, the stored source is byte for byte one of them and runs, no temp file is left', async () => {
+    // big enough that a partial write is visible, and of a different length per version
+    // the same function builds the bodies here and in the controlplane container: they are too large for a command line
+    const bodiesOf = () => Array.from({ length: 8 }, (_, i) => `Deno.serve(() => new Response("v${i}"));\n` + `// padding of version ${i}\n`.repeat(1500 + i));
+    const bodies = bodiesOf();
+    const statuses = JSON.parse(inCp(`Promise.all((${bodiesOf})().map((body) => fetch('http://127.0.0.1:8080/api/projects/${A.ref}/functions/race', { method: 'PUT', headers: { authorization: 'Bearer ' + process.env.CONTROLPLANE_TOKEN, 'content-type': 'text/plain' }, body }).then((r) => r.status))).then((s) => console.log(JSON.stringify(s)))`));
     eq(statuses.join(','), '200,200,200,200,200,200,200,200', 'concurrent PUT statuses');
     const files = inCp(`console.log(require('fs').readdirSync('/functions-data/${A.ref}/race').join(','))`);
     eq(files, 'index.ts', 'files in the function directory');
-    const src = inCp(`console.log(require('fs').readFileSync('/functions-data/${A.ref}/race/index.ts','utf8'))`);
-    const versions = new Set(src.match(/Response\("v\d"\)/g));
-    eq(versions.size, 1, `the stored source mixes versions: ${[...versions].join(',')}`);
+    const stored = Buffer.from(inCp(`console.log(require('fs').readFileSync('/functions-data/${A.ref}/race/index.ts').toString('base64'))`), 'base64').toString('utf8');
+    const winner = bodies.indexOf(stored);
+    must(winner >= 0, `the stored source (${stored.length} bytes, starts ${JSON.stringify(stored.slice(0, 50))}) is not one of the submitted bodies`);
+    const res = await http(url(A, '/functions/v1/race'), { headers: { apikey: A.anon, authorization: `Bearer ${A.anon}` } });
+    eq(res.status, 200, `calling the raced function (${res.text.slice(0, 200)})`);
+    eq(res.text, `v${winner}`, 'served version');
     eq(api('DELETE', `/api/projects/${A.ref}/functions/race`).status, 200, 'delete race function');
-    return `8x PUT 200, one file, one version (${[...versions][0]})`;
+    return `8x PUT 200, one file, ${stored.length} bytes equal to body v${winner}, invoked: v${winner}`;
   });
 
   await check('realtime: A broadcast + Postgres Changes work through its own tenant; A key on B is rejected', async () => {
@@ -881,9 +864,14 @@ try {
     const got = await wsSession(A.ref, A.anon, () => psql(`app_${A.ref}`, "insert into public.rt_e2e(v) values ('x')"));
     must(got.includes('joined') && got.includes('broadcast'), `A broadcast round trip: ${got.join(',')}`);
     must(got.includes('pg:INSERT'), `A Postgres Changes event missing: ${got.join(',')}`);
+    // B's own key first: otherwise a Realtime that refuses everyone on B would look like isolation
+    const own = await wsSession(B.ref, B.anon, undefined, 6000);
+    must(own.includes('joined'), `B's own anon key did not join a channel on B: ${own.join(',') || 'nothing'}`);
+    eq(await wsUpgradeStatus(B.ref, B.anon), 101, "upgrade on B with B's key");
+    eq(await wsUpgradeStatus(B.ref, A.anon), 401, "upgrade on B with A's key");
     const cross = await wsSession(B.ref, A.anon, undefined, 4000);
     must(!cross.includes('joined'), `A's anon key joined a channel on B: ${cross.join(',')}`);
-    return `A: ${got.join(',')}; A key on B: ${cross.join(',') || 'nothing'}`;
+    return `A: ${got.join(',')}; B key on B: joined; A key on B: upgrade 401`;
   });
 
   await check('race: concurrent pause/resume/delete calls are check-and-set (exactly one passes)', async () => {
@@ -919,6 +907,8 @@ try {
   await check('functions router: the container label equals the sha256 of functions/main/index.ts (what the container loaded)',async () => {
     const want = createHash('sha256').update(readFileSync(join(root, 'functions/main/index.ts'))).digest('hex');
     eq(docker(['inspect', '-f', '{{index .Config.Labels "multibase.router"}}', `functions-${A.ref}`]).out, want, 'multibase.router label of functions-A');
+    // its own project host is a link to the gateway container, not the host's published port (which a Linux engine cannot reach)
+    eq(docker(['inspect', '-f', '{{json .HostConfig.ExtraHosts}}|{{range .NetworkSettings.Networks}}{{json .Links}}{{end}}', `functions-${A.ref}`]).out, `null|["multibase-caddy-1:${A.ref}.localhost"]`, 'hosts and links of functions-A');
     return want.slice(0, 12);
   });
 
@@ -1000,6 +990,7 @@ try {
       eq(login.status, 200, 'A user can still log in (data survived)');
       const fn = await http(url(A, '/functions/v1/hello'), { headers: { apikey: A.anon, authorization: `Bearer ${A.anon}` } });
       eq(fn.status, 200, `A function after recovery (${fn.text.slice(0, 100)})`);
+      eq(fn.json.restStatus, 200, 'A function reaches its own project after recovery (the gateway container was recreated)');
       const pooled = psqlVia({ ...poolerLogin(A.ref), sql: 'select v from public.pooled_a' });
       eq(pooled.out, 'via pooler', `pooler query after recovery (${pooled.err.slice(0, 150)})`);
       eq((await http(url(A, '/storage/v1/bucket'), { headers: { authorization: `Bearer ${A.service}` } })).status, 200, 'storage after recovery');
@@ -1086,10 +1077,16 @@ try {
     // on disk: one or more files per object, found by the object's name under this project's storage tenant
     const diskFiles = (name) => Number(docker(['exec', STORAGE, 'sh', '-c', `find /var/lib/storage -type f -path '*${A.ref}*' -path '*/docs/${name}*' | wc -l`]).out);
     const rowsOf = (uid) => Number(psql(`app_${A.ref}`, `select count(*) from storage.objects where owner_id='${uid}'`));
-    const A_FILES = ['hello.txt', 'pic.png'];
+    const A_FILES = ['hello.txt', 'pic.png', 'res.txt'];
+    // a resumable upload nobody owns stays, sidecar included; one that was deleted again must lose the sidecar Storage leaves behind
+    await tusUpload(A.ref, A.service, 'docs', 'keep.txt', 'resumable, nobody owns it');
+    await tusUpload(A.ref, A.service, 'docs', 'gone.txt', 'resumable, deleted again');
+    eq((await http(url(A, '/storage/v1/object/docs/gone.txt'), { method: 'DELETE', headers: { authorization: `Bearer ${A.service}` } })).status, 200, 'delete gone.txt');
     for (const n of A_FILES) must(diskFiles(n) >= 1, `no file on disk for ${n} before erasure (the test would be vacuous; layout changed?)`);
     must(diskFiles('c.txt') >= 1, 'no file on disk for the bystander before erasure');
-    eq(rowsOf(A.userId), 2, 'objects owned by the erased user before');
+    eq(rowsOf(A.userId), 3, 'objects owned by the erased user before');
+    eq(diskFiles('res.txt'), 2, 'a resumable upload is an object file and a sidecar (the sidecar checks would be vacuous)');
+    eq(diskFiles('gone.txt'), 1, 'the sidecar Storage leaves after a delete (the sweep check would be vacuous)');
     eq(rowsOf(C.userId), 1, 'objects owned by the bystander before');
     const cBefore = diskFiles('c.txt');
     // attributable personal data of each user, in the places the erasure claims to cover: phone (auth.users), IP (sessions, audit log),
@@ -1121,6 +1118,8 @@ try {
     must(r.json.storage_objects >= 2, `storage objects erased: ${r.json.storage_objects}`);
     // the erased user: every file and row gone
     for (const n of A_FILES) eq(diskFiles(n), 0, `file of the erased user still on disk: ${n}`);
+    eq(diskFiles('gone.txt'), 0, 'sidecar of the deleted object');
+    eq(diskFiles('keep.txt'), 2, 'a live resumable object keeps its file and sidecar');
     eq(rowsOf(A.userId), 0, 'objects of the erased user');
     eq(JSON.stringify(personal(A, '203.0.113.7', PHONE_A)), JSON.stringify({ phone: 0, sessionIp: 0, flow: 0, auditIp: 0 }), 'phone / session IP / flow state / audit IP of the erased user');
     // the bystander: nothing of hers was touched

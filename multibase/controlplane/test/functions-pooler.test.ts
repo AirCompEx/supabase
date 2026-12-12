@@ -1,10 +1,11 @@
+import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, existsSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { FUNCTION_NAME_RE, FunctionsStore } from '../src/functions.js';
 import { activeRoute } from '../src/caddy.js';
-import { functionsSpec } from '../src/containers.js';
+import { functionsSpec, specStamp } from '../src/containers.js';
 import { loadConfig } from '../src/config.js';
 import { newProjectSecrets } from '../src/crypto.js';
 
@@ -75,6 +76,21 @@ describe('functions container and route', () => {
     expect(text).toContain(`SUPABASE_DB_URL=postgres://fn_${ref}:`);
     expect(text).not.toContain('supabase_admin');
     expect(text).not.toContain('pgbouncer');
+  });
+
+  // host-gateway reached Caddy on Docker Desktop only: on a Linux engine it is the bridge address, where the loopback-published port is closed
+  it('reaches its own project host through the gateway container on multibase-apps, not through the host', () => {
+    const spec = functionsSpec(loadConfig(env), ref, newProjectSecrets());
+    expect(spec.links).toEqual([`multibase-caddy-1:${ref}.localhost`]);
+    expect(JSON.stringify(spec)).not.toContain('host-gateway');
+    const other = functionsSpec(loadConfig({ ...env, GATEWAY_CONTAINER: 'other-caddy-1' }), ref, newProjectSecrets());
+    expect(other.links).toEqual([`other-caddy-1:${ref}.localhost`]);
+  });
+
+  // the stamp decides what an upgrade recreates: auth and rest, which have no link, must keep theirs
+  it('leaves the spec stamp of a container without links as it was', () => {
+    const spec = { name: 'x', image: 'i', env: ['A=1'], labels: {}, network: 'n', memoryBytes: 1 };
+    expect(specStamp(spec)).toBe(createHash('sha256').update(JSON.stringify(['i', ['A=1'], null, null, null, 1, 'n'])).digest('hex').slice(0, 16));
   });
 
   it('routes /functions/v1 only when enabled, and every project route carries the CORS handler and a preflight answer', () => {

@@ -18,7 +18,7 @@ const { loadConfig } = await import('../src/config.js');
 const { newProjectSecrets } = await import('../src/crypto.js');
 
 const ref = 'abcdefghij';
-const cfg = loadConfig({ MULTIBASE_MASTER_KEY: Buffer.alloc(32).toString('base64'), DB_SUPERUSER_PASSWORD: 'x', PGBOUNCER_PASSWORD: 'x', MULTIBASE_CP_PASSWORD: 'x', CONTROLPLANE_TOKEN: 'tok', STORAGE_ADMIN_KEY: 'k', UI_DIR: '/nonexistent' });
+const cfg = loadConfig({ MULTIBASE_MASTER_KEY: Buffer.alloc(32).toString('base64'), DB_SUPERUSER_PASSWORD: 'x', PGBOUNCER_PASSWORD: 'x', MULTIBASE_CP_PASSWORD: 'x', CONTROLPLANE_TOKEN: 'tok', STORAGE_ADMIN_KEY: 'k', UI_DIR: '/nonexistent', REALTIME_ENABLED: '1', REALTIME_API_JWT_SECRET: 'r' });
 const secrets = newProjectSecrets();
 const json = (status: number, body: unknown) => ({ status, body: JSON.stringify(body) });
 
@@ -28,6 +28,8 @@ function setup() {
   const row = { ref, name: 'n', status: 'DELETING', realtime: 'off', storage: 'shared', functions: 'off', pooler: 'off', secrets: Buffer.alloc(0) };
   const moves: string[] = [];
   const swept: string[] = [];
+  const database = { exists: true };
+  const files: string[] = [];
   const deps = {
     cfg,
     registry: {
@@ -44,12 +46,22 @@ function setup() {
     caddy: { removeRoute: async () => undefined },
     docker: { remove: async () => undefined },
     functionsStore: { removeProject: async () => undefined },
+    storageFiles: { removeProject: async () => void files.push(ref) },
     storage: new StorageAdmin('k', 'localhost'),
     realtime: { available: async () => true, deleteTenant: async () => void swept.push('realtime') },
-    pooler: { available: async () => true, deleteTenant: async () => void swept.push('pooler') },
-    db: { admin: { query: async (s: string) => (sql.push(s), { rows: [], rowCount: 0 }) } },
+    pooler: { enabled: true, available: async () => true, deleteTenant: async () => void swept.push('pooler') },
+    db: {
+      admin: {
+        query: async (s: string) => {
+          // the existence probe changes nothing, so it is not recorded with the statements that do
+          if (s.startsWith('SELECT 1 FROM pg_database')) return { rows: [], rowCount: database.exists ? 1 : 0 };
+          sql.push(s);
+          return { rows: [], rowCount: 0 };
+        },
+      },
+    },
   };
-  return { p: new Provisioner(deps as never), sql, removed, moves, swept, row };
+  return { p: new Provisioner(deps as never), sql, removed, moves, swept, row, database, files };
 }
 
 beforeEach(() => {
@@ -158,6 +170,7 @@ describe('data rights: an indeterminate Storage tenant lookup never lets teardow
         expect(calls.some((c) => c.startsWith('DELETE'))).toBe(false);
         expect(t.swept).toEqual([]);
         expect(t.sql).toEqual([]);
+        expect(t.files).toEqual([]);
         expect(t.row.status).toBe(moment === 'no DELETE during the rollback' ? 'FAILED' : 'DELETING');
 
         broken = false;
@@ -166,6 +179,7 @@ describe('data rights: an indeterminate Storage tenant lookup never lets teardow
         await t.p.runDelete(ref);
         expect(calls.filter((c) => /bucket|DELETE \d+ \/tenants/.test(c))).toEqual(['GET 5000 /bucket', 'POST 5000 /bucket/docs/empty', 'DELETE 5000 /bucket/docs', `DELETE 5001 /tenants/${ref}`]);
         expect(t.swept).toEqual(['realtime', 'pooler']);
+        expect(t.files).toEqual([ref]);
         expect(t.sql.some((q) => /DROP DATABASE/.test(q))).toBe(true);
         expect(t.removed).toEqual([ref]);
         vi.restoreAllMocks();
@@ -176,6 +190,36 @@ describe('data rights: an indeterminate Storage tenant lookup never lets teardow
       answer = (m, p) => (m === 'GET' && p === `/tenants/${ref}` ? json(500, {}) : json(200, {}));
       const t = setup();
       await expect(t.p.runDelete(ref)).rejects.toThrow(/storage tenant lookup/);
+    });
+  });
+
+  // a FAILED project whose rollback already removed everything is torn down again at every control-plane start
+  describe('a project with no database left keeps nothing, so nothing says it does', () => {
+    const outages = [
+      ['Storage is unavailable', '/status'],
+      ['the tenant lookup fails', `/tenants/${ref}`],
+    ] as const;
+
+    it.each(outages)('%s: no [LOUD] line, and the rest of the cleanup runs', async (_what, failing) => {
+      const err = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      answer = (m, p) => (m === 'GET' && p === failing ? json(500, {}) : json(200, {}));
+      const t = setup();
+      t.database.exists = false;
+      t.row.status = 'FAILED';
+      t.row.pooler = 'shared';
+      await t.p.teardown(t.row as never, secrets, { purgeObjects: true, bestEffort: true });
+      expect(err.mock.calls.map((c) => String(c[0])).filter((l) => l.includes('keeping'))).toEqual([]);
+      expect(t.swept).toEqual(['pooler']);
+      vi.restoreAllMocks();
+    });
+
+    it('a delete of it completes while Storage is unavailable', async () => {
+      answer = (m, p) => (m === 'GET' && p === '/status' ? json(500, {}) : json(200, {}));
+      const t = setup();
+      t.database.exists = false;
+      await t.p.runDelete(ref);
+      expect(calls.some((c) => c.startsWith('DELETE'))).toBe(false);
+      expect(t.removed).toEqual([ref]);
     });
   });
 
