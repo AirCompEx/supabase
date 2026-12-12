@@ -48,30 +48,57 @@ export function newProjectSecrets(nowSeconds = Math.floor(Date.now() / 1000)): P
   };
 }
 
-// Layout: key id (1 byte) | iv (12) | GCM tag (16) | ciphertext.
-export function encryptSecrets(keys: KeyRing, keyId: number, secrets: ProjectSecrets): Buffer {
-  const key = keys.get(keyId);
-  if (!key) throw new Error(`no master key with id ${keyId}`);
+// Two layouts, told apart by the first byte (key ids start at 1, so 0 is free to mean "versioned"):
+//   v2 (current): 0x00 | key id (1) | iv (12) | GCM tag (16) | ciphertext, with associated data "multibase-secrets/v2\0" + project ref,
+//                 so a blob copied into another project's row fails authentication instead of handing out the first project's secrets.
+//   v1 (legacy):  key id (1) | iv (12) | GCM tag (16) | ciphertext, no associated data. Still readable only to be re-sealed as v2 by the
+//                 startup migration (Registry.migrateSecrets); the registry refuses it once that has run.
+const V2_MARK = 0;
+const aad = (ref: string): Buffer => Buffer.from(`multibase-secrets/v2\0${ref}`, 'utf8');
+
+function seal(key: Buffer, header: Buffer, secrets: ProjectSecrets, associated?: Buffer): Buffer {
   const iv = randomBytes(IV_LEN);
   const cipher = createCipheriv('aes-256-gcm', key, iv);
+  if (associated) cipher.setAAD(associated);
   const enc = Buffer.concat([cipher.update(JSON.stringify(secrets), 'utf8'), cipher.final()]);
-  return Buffer.concat([Buffer.from([keyId]), iv, cipher.getAuthTag(), enc]);
+  return Buffer.concat([header, iv, cipher.getAuthTag(), enc]);
+}
+
+export function encryptSecrets(keys: KeyRing, keyId: number, ref: string, secrets: ProjectSecrets): Buffer {
+  const key = keys.get(keyId);
+  if (!key || keyId < 1 || keyId > 255) throw new Error(`no master key with id ${keyId}`);
+  return seal(key, Buffer.from([V2_MARK, keyId]), secrets, aad(ref));
+}
+
+// The pre-v2 layout, kept only so tests (and a rollback drill) can produce what the 3 live projects were sealed with.
+export function encryptSecretsLegacy(keys: KeyRing, keyId: number, secrets: ProjectSecrets): Buffer {
+  const key = keys.get(keyId);
+  if (!key || keyId < 1 || keyId > 255) throw new Error(`no master key with id ${keyId}`);
+  return seal(key, Buffer.from([keyId]), secrets);
+}
+
+export function isLegacyBlob(blob: Buffer): boolean {
+  return blob[0] !== V2_MARK;
 }
 
 export function keyIdOf(blob: Buffer): number {
-  const id = blob[0];
+  const id = isLegacyBlob(blob) ? blob[0] : blob[1];
   if (id === undefined) throw new Error('empty secrets blob');
   return id;
 }
 
-export function decryptSecrets(keys: KeyRing, blob: Buffer): ProjectSecrets {
+export function decryptSecrets(keys: KeyRing, ref: string, blob: Buffer, opts: { allowLegacy?: boolean } = {}): ProjectSecrets {
+  const legacy = isLegacyBlob(blob);
+  if (legacy && !(opts.allowLegacy ?? true)) throw new Error(`secrets of ${ref} are in the pre-v2 format (no project binding); refusing to read them`);
   const keyId = keyIdOf(blob);
   const key = keys.get(keyId);
   if (!key) throw new Error(`secrets use master key id ${keyId}, which this control plane does not have`);
-  const iv = blob.subarray(1, 1 + IV_LEN);
-  const tag = blob.subarray(1 + IV_LEN, 1 + IV_LEN + TAG_LEN);
-  const data = blob.subarray(1 + IV_LEN + TAG_LEN);
+  const start = legacy ? 1 : 2;
+  const iv = blob.subarray(start, start + IV_LEN);
+  const tag = blob.subarray(start + IV_LEN, start + IV_LEN + TAG_LEN);
+  const data = blob.subarray(start + IV_LEN + TAG_LEN);
   const decipher = createDecipheriv('aes-256-gcm', key, iv);
+  if (!legacy) decipher.setAAD(aad(ref));
   decipher.setAuthTag(tag);
   const plain = Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
   return JSON.parse(plain) as ProjectSecrets;

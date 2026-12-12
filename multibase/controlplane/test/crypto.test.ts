@@ -1,27 +1,50 @@
 import { createHmac } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
-import { decryptSecrets, encryptSecrets, newProjectSecrets, randomRef, safeEqual, signJwt } from '../src/crypto.js';
+import { decryptSecrets, encryptSecrets, encryptSecretsLegacy, keyIdOf, newProjectSecrets, randomRef, safeEqual, signJwt } from '../src/crypto.js';
 
 const keys = new Map([[1, Buffer.alloc(32, 7)]]);
+const A = 'aaaaaaaaaa';
+const B = 'bbbbbbbbbb';
 
 describe('secrets sealing', () => {
-  it('round-trips and carries the key id in the first byte', () => {
+  it('round-trips; v2 starts with the version mark and carries the key id in the second byte', () => {
     const s = newProjectSecrets();
-    const blob = encryptSecrets(keys, 1, s);
-    expect(blob[0]).toBe(1);
-    expect(decryptSecrets(keys, blob)).toEqual(s);
+    const blob = encryptSecrets(keys, 1, A, s);
+    expect(blob[0]).toBe(0);
+    expect(keyIdOf(blob)).toBe(1);
+    expect(decryptSecrets(keys, A, blob)).toEqual(s);
+  });
+
+  it('is bound to the project: A\'s blob copied into B\'s row does not decrypt', () => {
+    const blob = encryptSecrets(keys, 1, A, newProjectSecrets());
+    expect(() => decryptSecrets(keys, B, blob)).toThrow();
+  });
+
+  it('a v1 (no associated data) blob still decrypts, whatever ref it is read for, until legacy is switched off', () => {
+    const s = newProjectSecrets();
+    const old = encryptSecretsLegacy(keys, 1, s);
+    expect(old[0]).toBe(1);
+    expect(keyIdOf(old)).toBe(1);
+    expect(decryptSecrets(keys, A, old)).toEqual(s);
+    expect(() => decryptSecrets(keys, A, old, { allowLegacy: false })).toThrow(/pre-v2/);
+  });
+
+  it('a v2 blob cannot be passed off as v1 by editing the mark, nor the reverse', () => {
+    const v2 = encryptSecrets(keys, 1, A, newProjectSecrets());
+    const forged = Buffer.concat([Buffer.from([1]), v2.subarray(2)]); // v2 body relabelled v1: no AAD is applied, so the tag fails
+    expect(() => decryptSecrets(keys, A, forged)).toThrow();
   });
 
   it('refuses a blob sealed with a key id it does not hold', () => {
-    const blob = encryptSecrets(keys, 1, newProjectSecrets());
-    blob[0] = 9;
-    expect(() => decryptSecrets(keys, blob)).toThrow(/master key id 9/);
+    const blob = encryptSecrets(keys, 1, A, newProjectSecrets());
+    blob[1] = 9;
+    expect(() => decryptSecrets(keys, A, blob)).toThrow(/master key id 9/);
   });
 
   it('fails on tampering', () => {
-    const blob = encryptSecrets(keys, 1, newProjectSecrets());
+    const blob = encryptSecrets(keys, 1, A, newProjectSecrets());
     blob[blob.length - 1] = (blob[blob.length - 1] ?? 0) ^ 1;
-    expect(() => decryptSecrets(keys, blob)).toThrow();
+    expect(() => decryptSecrets(keys, A, blob)).toThrow();
   });
 });
 

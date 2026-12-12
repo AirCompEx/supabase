@@ -1,5 +1,5 @@
 import type { Db } from './db.js';
-import { type KeyRing, type ProjectSecrets, decryptSecrets, encryptSecrets, keyIdOf, randomHex } from './crypto.js';
+import { type KeyRing, type ProjectSecrets, decryptSecrets, encryptSecrets, isLegacyBlob, keyIdOf, randomHex } from './crypto.js';
 
 export type Status = 'CREATING' | 'ACTIVE' | 'PAUSING' | 'PAUSED' | 'RESUMING' | 'DELETING' | 'FAILED';
 export type Flag3 = 'off' | 'shared' | 'dedicated';
@@ -35,7 +35,7 @@ export class Registry {
   ) {}
 
   async insert(p: NewProject): Promise<ProjectRow> {
-    const blob = encryptSecrets(this.keys, this.activeKeyId, p.secrets);
+    const blob = encryptSecrets(this.keys, this.activeKeyId, p.ref, p.secrets);
     const res = await this.db.registry.query<ProjectRow>(
       `INSERT INTO projects (ref, name, status, realtime, storage, functions, pooler, secrets)
        VALUES ($1, $2, 'CREATING', $3, $4, $5, $6, $7) RETURNING *`,
@@ -74,8 +74,31 @@ export class Registry {
     const s = this.secretsOf(row);
     if (s.passwords.pool && s.passwords.dash) return s;
     const filled: ProjectSecrets = { ...s, passwords: { ...s.passwords, pool: s.passwords.pool || randomHex(24), dash: s.passwords.dash || randomHex(24) } };
-    await this.db.registry.query('UPDATE projects SET secrets = $2 WHERE ref = $1', [row.ref, encryptSecrets(this.keys, this.activeKeyId, filled)]);
+    await this.db.registry.query('UPDATE projects SET secrets = $2 WHERE ref = $1', [row.ref, encryptSecrets(this.keys, this.activeKeyId, row.ref, filled)]);
     return filled;
+  }
+
+  // Until migrateSecrets has run, rows sealed before the project binding (v1, no associated data) are still readable.
+  private allowLegacy = true;
+
+  // One-time, idempotent startup migration: re-seals every v1 row as v2 (bound to its ref), then stops reading v1 at all, so a
+  // swapped-in old-format blob cannot be used to bypass the binding. Each row is handled under `lock` (the project's lifecycle lock)
+  // and written compare-and-set on the old blob, so a concurrent backfill or re-seal is never overwritten. Returns how many it moved.
+  async migrateSecrets(lock: <T>(ref: string, fn: () => Promise<T>) => Promise<T>): Promise<number> {
+    let moved = 0;
+    for (const { ref } of await this.list()) {
+      await lock(ref, async () => {
+        const row = await this.get(ref);
+        if (!row || !isLegacyBlob(row.secrets)) return;
+        const sealed = encryptSecrets(this.keys, this.activeKeyId, ref, this.secretsOf(row));
+        const res = await this.db.registry.query('UPDATE projects SET secrets = $3 WHERE ref = $1 AND secrets = $2', [ref, row.secrets, sealed]);
+        if ((res.rowCount ?? 0) > 0) moved++;
+      });
+    }
+    this.allowLegacy = false;
+    // anything still v1 (a failed CAS) must not go unnoticed: it would be unreadable from now on
+    for (const r of await this.list()) if (isLegacyBlob(r.secrets)) throw new Error(`secrets of ${r.ref} are still in the pre-v2 format after the migration`);
+    return moved;
   }
 
   async remove(ref: string): Promise<void> {
@@ -83,7 +106,7 @@ export class Registry {
   }
 
   secretsOf(row: ProjectRow): ProjectSecrets {
-    return decryptSecrets(this.keys, row.secrets);
+    return decryptSecrets(this.keys, row.ref, row.secrets, { allowLegacy: this.allowLegacy });
   }
 
   // Refuse to run when a row was sealed with a key this process does not hold (spec 5.3).

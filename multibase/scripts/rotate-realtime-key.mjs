@@ -1,10 +1,13 @@
 #!/usr/bin/env node
-// Owner-run migration for an install made before REALTIME_DB_ENC_KEY existed (Realtime then used the public stock key).
-//   1. appends a random REALTIME_DB_ENC_KEY to .env, only if .env has none (an existing key is never changed)
+// Owner-run ONE-TIME MIGRATION for an install made before REALTIME_DB_ENC_KEY existed (Realtime then used the public stock key).
+// Despite its name it does NOT rotate by default. Usage: node scripts/rotate-realtime-key.mjs [--dry-run] [--rotate]
+//   1. appends a random REALTIME_DB_ENC_KEY to .env, only if .env has none (an existing key is kept, unless --rotate)
 //   2. rebuilds/restarts the control plane if its image changed, and recreates the realtime container so it starts with that key
 //      (compose recreates a container only when its config changed)
 //   3. asks the control plane to re-register every realtime='shared' project's tenant, which re-encrypts the stored settings
 // Safe to run twice: step 1 is a no-op once the key exists, step 3 replaces tenants from the registry's own secrets each time.
+// --rotate replaces an existing key with a fresh random one, then runs steps 2 and 3 (tenant settings are re-encrypted under it; a
+//   run interrupted after step 1 is finished by running the script again, without --rotate: the new key is then already in .env).
 // Prints no secret. --dry-run changes nothing.
 import { randomInt } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
@@ -15,6 +18,7 @@ import { fileURLToPath } from 'node:url';
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const envPath = join(root, '.env');
 const dryRun = process.argv.includes('--dry-run');
+const rotate = process.argv.includes('--rotate');
 
 function fail(msg) {
   console.error(msg);
@@ -40,22 +44,23 @@ if (existing !== undefined && existing !== '' && existing.length !== 16) {
 const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
 const fresh = Array.from({ length: 16 }, () => chars[randomInt(chars.length)]).join('');
 
-if (!existing) {
+if (!existing || rotate) {
+  const verb = existing ? 'replace' : 'append';
   if (dryRun) {
-    console.log('would append REALTIME_DB_ENC_KEY to .env');
+    console.log(`would ${verb} REALTIME_DB_ENC_KEY in .env`);
   } else {
     const idx = lines.findIndex((l) => l.startsWith('REALTIME_DB_ENC_KEY='));
     if (idx !== -1) {
-      lines[idx] = `REALTIME_DB_ENC_KEY=${fresh}${lines[idx].endsWith('\r') ? '\r' : ''}`; // an empty line from a half-edited file
+      lines[idx] = `REALTIME_DB_ENC_KEY=${fresh}${lines[idx].endsWith('\r') ? '\r' : ''}`; // an empty line, or the key --rotate replaces
       writeFileSync(envPath, lines.join('\n'), 'latin1');
     } else {
       const sep = text === '' || text.endsWith('\n') ? '' : '\n';
       writeFileSync(envPath, `${text}${sep}REALTIME_DB_ENC_KEY=${fresh}\n`, 'latin1');
     }
-    console.log('appended REALTIME_DB_ENC_KEY to .env');
+    console.log(`${existing ? 'replaced' : 'appended'} REALTIME_DB_ENC_KEY in .env`);
   }
 } else {
-  console.log('REALTIME_DB_ENC_KEY already in .env; keeping it');
+  console.log('REALTIME_DB_ENC_KEY already in .env; keeping it (this is a one-time migration; pass --rotate to replace the key)');
 }
 
 if (valueOf('REALTIME_ENABLED') !== '1') {

@@ -3,10 +3,10 @@
 // the SUPAVISOR_* keys if an older install lacks them). It never changes, reorders or re-generates a value that is already there,
 // and prints key NAMES only, never a value. --dry-run changes nothing.
 //   node scripts/upgrade-env.mjs && docker compose up -d --build
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { addedKeys } from './env-keys.mjs';
+import { addedKeys, appendEnvPairs } from './env-keys.mjs';
 
 const envPath = join(dirname(fileURLToPath(import.meta.url)), '..', '.env');
 const dryRun = process.argv.includes('--dry-run');
@@ -32,10 +32,6 @@ if (short !== undefined && short !== '' && short.length < 32) {
   process.exit(1);
 }
 
-if (missing.length > 0 && !dryRun) {
-  const eol = text.includes('\r\n') ? '\r\n' : '\n';
-  const lead = text === '' || text.endsWith('\n') ? '' : eol;
-  writeFileSync(envPath, text + lead + missing.map(([k, v]) => `${k}=${v}`).join(eol) + eol, 'latin1');
-}
+if (missing.length > 0 && !dryRun) appendEnvPairs(envPath, missing);
 console.log(`${dryRun ? 'dry run: would add' : 'added'} ${missing.length} key(s): ${missing.map(([k]) => k).join(', ') || 'none'}; every existing value left as it was.`);
 if (empty.length > 0) console.log(`warning: ${empty.join(', ')} present but empty in .env; set a value by hand (not touched).`);

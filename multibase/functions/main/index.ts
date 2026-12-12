@@ -17,6 +17,18 @@ function fromB64Url(s: string): Uint8Array {
   return Uint8Array.from(bin, (c) => c.charCodeAt(0));
 }
 
+// Time claims of an already signature-checked token. A claim that is present must be a finite number: a string, null or NaN is
+// rejected, not read as "no expiry". exp must be in the future, nbf not in the future (seconds since the epoch).
+// The block below is plain JavaScript on purpose: controlplane/test/functions-claims.test.ts extracts and runs it as is.
+// claims:begin
+const claimsValid = (claims /* : any */, now /* : number */) => {
+  if (typeof claims !== 'object' || claims === null || Array.isArray(claims)) return false;
+  if ('exp' in claims && !(typeof claims.exp === 'number' && Number.isFinite(claims.exp) && claims.exp > now)) return false;
+  if ('nbf' in claims && !(typeof claims.nbf === 'number' && Number.isFinite(claims.nbf) && claims.nbf <= now)) return false;
+  return true;
+};
+// claims:end
+
 // true only for a well-formed HS256 token signed with this project's secret and not expired
 async function validJwt(token: string): Promise<boolean> {
   if (JWT_SECRET === '') return false;
@@ -28,7 +40,7 @@ async function validJwt(token: string): Promise<boolean> {
     const ok = await crypto.subtle.verify('HMAC', hmacKey, fromB64Url(parts[2]), enc.encode(`${parts[0]}.${parts[1]}`));
     if (!ok) return false;
     const claims = JSON.parse(new TextDecoder().decode(fromB64Url(parts[1])));
-    return typeof claims.exp !== 'number' || claims.exp > Math.floor(Date.now() / 1000);
+    return claimsValid(claims, Math.floor(Date.now() / 1000));
   } catch {
     return false;
   }

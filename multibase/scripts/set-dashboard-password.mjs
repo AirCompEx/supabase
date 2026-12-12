@@ -4,14 +4,13 @@
 import { randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import { CADDY_IMAGE, hashPassword } from './caddy-hash.mjs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const envPath = join(root, '.env');
 const dryRun = process.argv.includes('--dry-run');
-// keep in sync with the caddy image in compose.yaml and scripts/init-env.mjs
-const CADDY_IMAGE = 'caddy:2.11.9';
 
 function fail(msg) {
   console.error(msg);
@@ -35,13 +34,9 @@ const userLine = lines.find((l) => l.startsWith('DASHBOARD_USERNAME='));
 if (!userLine) fail('.env has no DASHBOARD_USERNAME= line; not touching it.');
 const username = userLine.slice('DASHBOARD_USERNAME='.length).replace(/\r$/, '').replace(/^(['"])(.*)\1$/, '$2');
 
-const hashed = spawnSync('docker', ['run', '--rm', CADDY_IMAGE, 'caddy', 'hash-password', '--plaintext', password], {
-  encoding: 'utf8',
-});
-const hash = (hashed.stdout ?? '').trim();
-if (hashed.status !== 0 || !hash.startsWith('$2')) {
-  fail(`could not compute the hash with \`docker run ${CADDY_IMAGE} caddy hash-password\``);
-}
+// the password goes to docker's stdin, never into argv (scripts/caddy-hash.mjs)
+const hash = hashPassword(password);
+if (!hash) fail(`could not compute the hash with \`docker run -i ${CADDY_IMAGE} caddy hash-password\``);
 
 // single quotes, as init-env.mjs writes it: docker compose does not interpolate $ inside them
 const eol = lines[hashIdx].endsWith('\r') ? '\r' : '';
@@ -54,15 +49,17 @@ if (dryRun) {
 
 writeFileSync(envPath, lines.join('\n'), 'latin1');
 
+// The hash in .env is already the new one, so the password is shown BEFORE the fallible Caddy recreate: if that fails the owner still
+// holds the only copy of the password that matches .env (running the compose command below makes it apply).
+console.log(`dashboard username: ${username}`);
+console.log(`dashboard password: ${password}`);
+console.log('(shown once; it is not stored anywhere, only its hash is in .env)');
+
 // Caddy reads the env only at start; the hash change makes compose recreate it, --force-recreate makes it certain
 const up = spawnSync('docker', ['compose', 'up', '-d', '--force-recreate', '--no-deps', 'caddy'], {
   cwd: root,
   stdio: ['ignore', 'ignore', 'inherit'],
 });
 if (up.status !== 0) {
-  fail('.env updated, but `docker compose up -d --force-recreate --no-deps caddy` failed; run it yourself. The new password is NOT shown.');
+  fail('.env updated, but `docker compose up -d --force-recreate --no-deps caddy` failed; run it yourself and the new password above applies.');
 }
-
-console.log(`dashboard username: ${username}`);
-console.log(`dashboard password: ${password}`);
-console.log('(shown once; it is not stored anywhere, only its hash is in .env)');

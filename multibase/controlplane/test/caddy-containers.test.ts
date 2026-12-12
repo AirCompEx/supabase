@@ -70,6 +70,19 @@ describe('caddy routes (spec 5.4)', () => {
     expect(route['@id']).toBe(`proj-${ref}`);
     expect(JSON.stringify(route)).toContain('"status_code":503');
   });
+
+  it('gives a paused project the same CORS headers and preflight answer as an active one', () => {
+    const active = activeRoute({ ref, host, storage: false, realtime: false, functions: false }) as unknown as { handle: Record<string, unknown>[] };
+    const paused = pausedRoute(ref, host) as unknown as { handle: { handler: string; routes?: { match?: unknown[]; handle: Record<string, unknown>[] }[] }[] };
+    expect(paused.handle[0]).toEqual(active.handle[0]); // the deferred Access-Control-Allow-Origin / Expose-Headers handler, identical
+    const sub = paused.handle[1]!;
+    expect(sub.handler).toBe('subroute');
+    const [preflight, fallback] = sub.routes!;
+    expect(preflight!.match).toEqual([{ method: ['OPTIONS'], header: { 'Access-Control-Request-Method': ['*'] } }]);
+    expect(preflight!.handle[0]).toMatchObject({ status_code: 204, headers: { 'Access-Control-Allow-Origin': ['*'], 'Access-Control-Max-Age': ['86400'] } });
+    expect(fallback!.handle[0]).toMatchObject({ status_code: 503, headers: { 'Retry-After': ['30'] }, body: 'project paused' });
+    expect(pausedRoute(ref, host)).toMatchObject({ terminal: true, match: [{ host: [host] }] });
+  });
 });
 
 describe('config', () => {

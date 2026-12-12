@@ -8,7 +8,7 @@ import { runAuditPurge } from './erasure.js';
 import { HealthChecker } from './health.js';
 import { sleep } from './http.js';
 import { Provisioner } from './provision.js';
-import { reconcile, repairRoutes } from './reconcile.js';
+import { reconcile, recoverStuck, repairRoutes } from './reconcile.js';
 import { PoolerAdmin } from './pooler.js';
 import { RealtimeAdmin } from './realtime.js';
 import { Registry } from './registry.js';
@@ -30,6 +30,8 @@ async function main(): Promise<void> {
 
   await bootstrapDatabase(cfg, db);
   await registry.assertKeysKnown();
+  const migrated = await registry.migrateSecrets((ref, fn) => provisioner.locked(ref, fn));
+  if (migrated > 0) console.log(`[controlplane] re-sealed ${migrated} project secret blob(s) bound to their project`);
 
   const app = await buildServer(provisioner);
   await app.listen({ host: '0.0.0.0', port: cfg.port });
@@ -63,6 +65,16 @@ async function main(): Promise<void> {
       })
       .finally(() => { repairing = false; });
   }, 3_000);
+  // every 30 s: a row stuck in PAUSING/RESUMING for over cfg.stuckMinutes (a transient registry error, a failed undo) is finished by
+  // re-running its sequence; separate from the route repair above so a long sequence never delays routes
+  let recovering = false;
+  setInterval(() => {
+    if (recovering) return;
+    recovering = true;
+    void recoverStuck(provisioner, cfg.stuckMinutes * 60_000)
+      .catch((e: unknown) => console.error(`[reconcile] stuck recovery: ${String(e)}`))
+      .finally(() => { recovering = false; });
+  }, 30_000);
   // retention (90 days): once at startup, so restarts more frequent than the interval cannot starve it, then daily; every project whose
   // database exists, paused ones included
   const purgeAudit = (): void => void runAuditPurge(registry, db).catch((e: unknown) => console.error(`[audit] ${String(e)}`));

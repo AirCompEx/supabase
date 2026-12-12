@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 // Generates .env with random secrets. Never overwrites an existing .env.
 import { randomBytes } from 'node:crypto';
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { spawnSync } from 'node:child_process';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { addedKeys as added, alnum, hex } from './env-keys.mjs';
+import { CADDY_IMAGE, hashPassword } from './caddy-hash.mjs';
+import { addedKeys as added, alnum, appendEnvPairs, hex } from './env-keys.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const envPath = join(root, '.env');
@@ -15,7 +15,7 @@ const envPath = join(root, '.env');
 if (existsSync(envPath)) {
   const have = new Set(readFileSync(envPath, 'utf8').split('\n').map((l) => l.slice(0, l.indexOf('='))));
   const missing = added().filter(([k]) => !have.has(k));
-  if (missing.length > 0) appendFileSync(envPath, missing.map(([k, v]) => `${k}=${v}`).join('\n') + '\n');
+  appendEnvPairs(envPath, missing); // starts on a fresh line even when the last line has no trailing newline
   console.log(`.env already exists; existing values untouched. Added ${missing.length} missing key(s): ${missing.map(([k]) => k).join(', ') || 'none'}`);
   process.exit(0);
 }
@@ -23,14 +23,9 @@ if (existsSync(envPath)) {
 const dashboardUser = 'admin';
 const dashboardPassword = alnum(20);
 
-const hashed = spawnSync(
-  'docker',
-  ['run', '--rm', 'caddy:2.11.9', 'caddy', 'hash-password', '--plaintext', dashboardPassword],
-  { encoding: 'utf8' },
-);
-const hash = (hashed.stdout ?? '').trim();
-if (hashed.status !== 0 || !hash.startsWith('$2')) {
-  console.error('could not compute the dashboard password hash with `docker run caddy:2.11.9 caddy hash-password`');
+const hash = hashPassword(dashboardPassword);
+if (!hash) {
+  console.error(`could not compute the dashboard password hash with \`docker run -i ${CADDY_IMAGE} caddy hash-password\``);
   process.exit(1);
 }
 

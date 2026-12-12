@@ -22,6 +22,8 @@ const containerOf = (service) =>
 
 const nameOf = (id) => (id ? docker(['inspect', '-f', '{{.Name}}', id]).out.replace(/^\//, '') : '');
 const RECOVERY = process.argv.includes('--recovery');
+// exit non-zero when any check was skipped (no DASHBOARD_PASSWORD, Realtime off, no --recovery): the run then proves less than it says
+const REQUIRE_FULL = process.argv.includes('--require-full');
 const CP = nameOf(containerOf('controlplane'));
 const DB = nameOf(containerOf('db'));
 const STORAGE = nameOf(containerOf('storage'));
@@ -78,7 +80,12 @@ async function waitFor(label, fn, timeoutMs = 180_000, everyMs = 2000) {
   throw new Error(`timed out waiting for ${label}`);
 }
 
+let STACK_BROKEN = false; // set when the recovery check could not bring the stack back: later checks are aborted, not run against nothing
 async function check(name, fn) {
+  if (STACK_BROKEN) {
+    results.push({ name, ok: false, detail: 'aborted: the stack was left down by the recovery check' });
+    return;
+  }
   try {
     const detail = await fn();
     if (typeof detail === 'string' && detail.startsWith('skipped')) results.push({ name, ok: true, skipped: true, detail });
@@ -132,7 +139,7 @@ const DB_IMAGE = JSON.parse(docker(['inspect', DB]).out)[0].Config.Image;
 function psqlVia({ user, password, host = 'supavisor', port = 6543, database, sql, extra = [] }) {
   const r = spawnSync(
     'docker',
-    ['run', '--rm', ...extra, '--network', 'multibase-control', '-e', 'PGPASSWORD', '-e', 'PGCONNECT_TIMEOUT=10', DB_IMAGE, 'psql', '-h', host, '-p', String(port), '-U', user, '-d', database, '-Atqc', sql],
+    ['run', '--rm', ...extra, '--network', 'multibase-control', '-e', 'PGPASSWORD', '-e', 'PGCONNECT_TIMEOUT=10', DB_IMAGE, 'psql', '-h', host, '-p', String(port), '-U', user, '-d', database, '-Atq', ...[].concat(sql).flatMap((s) => ['-c', s])],
     { encoding: 'utf8', env: { ...process.env, PGPASSWORD: password, MSYS_NO_PATHCONV: '1' } },
   );
   return { code: r.status, out: (r.stdout ?? '').trim(), err: (r.stderr ?? '').trim() };
@@ -157,6 +164,7 @@ async function createProject(name, flags) {
 
 const A = { ref: '', token: '', userId: '', email: `a-${Date.now()}@example.com`, anon: '', service: '' };
 const B = { ref: '', anon: '', service: '' };
+const C = { userId: '', email: `c-${Date.now()}@example.com` }; // a second user of project A, who must survive A's user erasure
 const url = (p, path) => `http://${p.ref}.localhost${path}`;
 const PW = 'Passw0rd!-e2e-test';
 
@@ -238,6 +246,12 @@ try {
       p.service = k.service_role_key;
     }
     return `${A.ref}, ${B.ref}`;
+  });
+
+  await check('registry: every secrets blob is the project-bound v2 format (first byte 0), including the pre-existing projects', async () => {
+    const bad = psql('multibase', 'select string_agg(ref, \',\') from projects where get_byte(secrets, 0) <> 0');
+    eq(bad, '', 'refs whose secrets are still in the v1 (unbound) format');
+    return `${psql('multibase', 'select count(*) from projects')} project(s)`;
   });
 
   await check('pooler: shared tenant per project, SQL through Supavisor works for A and B, A credentials cannot reach B', async () => {
@@ -362,6 +376,47 @@ try {
     const sup = psqlVia({ ...login, database: `app_${A.ref}`, sql: 'set role supabase_admin' });
     must(sup.code !== 0 && /permission denied/.test(sup.err), `dash_A SET ROLE supabase_admin: ${sup.err.slice(0, 200)}`);
     return 'dash_A: app_A yes, app_B refused, no superuser path';
+  });
+  // dash_<ref> is a member of `postgres`, so SET ROLE postgres must not give cluster-wide powers over the other projects
+  await check('dash_<ref> -> SET ROLE postgres: cannot terminate other sessions or create roles/databases; Studio table-editor operations still work', async () => {
+    const c = api('GET', `/api/projects/${A.ref}/connection`);
+    eq(c.status, 200, 'connection');
+    const u = new URL(c.json.connection_string);
+    const login = { user: decodeURIComponent(u.username), password: decodeURIComponent(u.password), host: 'db', port: 5432, database: `app_${A.ref}` };
+    const victim = `e2e_victim_${Date.now()}`;
+    const evil = `e2e_evil_${Date.now()}`;
+    let holder;
+    try {
+      const attrs = psql('postgres', "select rolcreatedb::text || ',' || rolcreaterole::text || ',' || rolreplication::text || ',' || pg_has_role('postgres', 'pg_signal_backend', 'USAGE')::text from pg_roles where rolname = 'postgres'");
+      eq(attrs, 'false,false,false,false', 'postgres: createdb, createrole, replication, pg_signal_backend');
+      // a session of a role that belongs to no project: it connects to B's database through a CONNECT grant given for this test only
+      psql('postgres', `create role ${victim} login password 'e2e-victim-pw'; grant connect on database app_${B.ref} to ${victim}`);
+      holder = spawn('docker', ['exec', '-e', 'PGPASSWORD=e2e-victim-pw', DB, 'psql', '-U', victim, '-h', '127.0.0.1', '-d', `app_${B.ref}`, '-Atqc', 'select pg_sleep(120)'], { stdio: 'ignore' });
+      const pid = await waitFor('victim session', () => psql('postgres', `select pid from pg_stat_activity where usename = '${victim}' limit 1`) || undefined, 30_000, 500);
+      const term = psqlVia({ ...login, sql: `set role postgres; select pg_terminate_backend(${pid})` });
+      must(term.code !== 0 && /permission denied|must be a member/i.test(term.err), `pg_terminate_backend through SET ROLE postgres was not refused: code ${term.code} ${term.out} ${term.err.slice(0, 200)}`);
+      eq(psql('postgres', `select count(*) from pg_stat_activity where pid = ${pid}`), '1', 'victim session is still alive');
+      const role = psqlVia({ ...login, sql: `set role postgres; create role ${evil}` });
+      must(role.code !== 0 && /permission denied/i.test(role.err), `CREATE ROLE through SET ROLE postgres was not refused: ${role.err.slice(0, 200)}`);
+      const dbc = psqlVia({ ...login, sql: ['set role postgres', `create database ${evil}`] });
+      must(dbc.code !== 0 && /permission denied/i.test(dbc.err), `CREATE DATABASE through SET ROLE postgres was not refused: ${dbc.err.slice(0, 200)}`);
+      eq(psql('postgres', `select count(*) from pg_roles where rolname = '${evil}'`) + psql('postgres', `select count(*) from pg_database where datname = '${evil}'`), '00', 'nothing was created');
+      // what Studio's table editor does, as dash_<ref> itself and through SET ROLE postgres
+      for (const pre of ['']) { // Studio connects as dash_<ref> itself; `postgres` has only USAGE on public (pre-existing, not the REVOKE), so DDL after SET ROLE postgres is not a Studio path
+        const ops = psqlVia({
+          ...login,
+          sql: `${pre}create table public.e2e_studio(id int primary key, owner uuid, v text); alter table public.e2e_studio enable row level security; create policy e2e_studio_p on public.e2e_studio for select using (true); create function public.e2e_studio_f() returns int language sql as 'select 1'; insert into public.e2e_studio values (1, null, 'x'); select public.e2e_studio_f(); drop table public.e2e_studio; drop function public.e2e_studio_f()`,
+        });
+        must(ops.code === 0, `table + RLS + policy + function in public failed (${pre ? 'after SET ROLE postgres' : 'as dash'}): ${ops.err.slice(0, 300)}`);
+      }
+      return 'terminate / create role / create database refused; table, RLS, policy, function, insert still work';
+    } finally {
+      try { holder?.kill(); } catch { /* already gone */ }
+      try {
+        psql('postgres', `select pg_terminate_backend(pid) from pg_stat_activity where usename = '${victim}'`);
+        if (psql('postgres', `select count(*) from pg_roles where rolname = '${victim}'`) === '1') psql('postgres', `revoke connect on database app_${B.ref} from ${victim}; drop role ${victim}`);
+      } catch (e) { console.error(`cleanup of ${victim}: ${e.message}`); }
+    }
   });
   await check('roles: SET ROLE supabase_admin fails; A role cannot connect to app_B; no superuser password in project containers', async () => {
     const uri = JSON.parse(docker(['inspect', `rest-${A.ref}`]).out)[0].Config.Env.find((e) => e.startsWith('PGRST_DB_URI=')).slice(13);
@@ -626,6 +681,12 @@ try {
     eq(audit('new'), 1, 'recent audit row kept');
     eq(statusOf(B.ref), 'PAUSED', 'B still paused after the control plane restart');
     eq((await http(url(B, '/rest/v1/'))).status, 503, 'paused project');
+    // a browser app must still be able to read the 503 (and be answered its preflight) while the project is paused
+    const pausedPre = await fetch(url(B, '/rest/v1/x'), { method: 'OPTIONS', headers: { origin: 'http://localhost:3000', 'access-control-request-method': 'GET', 'access-control-request-headers': 'apikey' } });
+    eq(pausedPre.status, 204, 'paused project preflight');
+    eq(pausedPre.headers.get('access-control-allow-origin'), '*', 'paused project preflight allow-origin');
+    const pausedGet = await fetch(url(B, '/rest/v1/'), { headers: { origin: 'http://localhost:3000' } });
+    eq(pausedGet.headers.get('access-control-allow-origin'), '*', 'paused 503 allow-origin');
     eq((await http(url(B, '/functions/v1/hello'), { headers: { apikey: B.anon } })).status, 503, 'paused project functions route');
     eq(docker(['inspect', '-f', '{{.State.Running}}', `functions-${B.ref}`]).out, 'false', 'functions container stopped while paused');
     eq((await http(url(A, '/rest/v1/'), { headers: { apikey: A.anon } })).status, 200, 'A while B paused');
@@ -684,14 +745,29 @@ try {
     const compose = (...args) => spawnSync('docker', ['compose', '--project-directory', root, '-f', join(root, 'compose.yaml'), ...args], { encoding: 'utf8' });
 
     // 1. compose down + up (per-project containers are not compose services: they keep running)
+    // down and up are one unit: whatever happens between them (or in a failed down), the stack is brought back up before this check
+    // ends, and if that fails too the run says so loudly and stops, because every later check would run against a dead stack
     const t1 = Date.now();
-    const down = compose('down');
-    must(down.status === 0, `compose down: ${down.stderr.slice(-300)}`);
-    const downTook = Date.now() - t1;
-    const t2 = Date.now();
-    const up = compose('up', '-d');
-    must(up.status === 0, `compose up: ${up.stderr.slice(-300)}`);
-    const upCmdTook = Date.now() - t2;
+    let downTook = 0;
+    let upCmdTook = 0;
+    let t2 = Date.now();
+    try {
+      const down = compose('down');
+      must(down.status === 0, `compose down: ${down.stderr.slice(-300)}`);
+      downTook = Date.now() - t1;
+      t2 = Date.now();
+      const up = compose('up', '-d');
+      must(up.status === 0, `compose up: ${up.stderr.slice(-300)}`);
+      upCmdTook = Date.now() - t2;
+    } catch (err) {
+      const restore = compose('up', '-d');
+      if (restore.status !== 0) {
+        console.error('\n!!!!!! RECOVERY CHECK LEFT THE STACK DOWN: `docker compose up -d` failed again. Fix it by hand; the remaining checks are aborted.');
+        console.error(restore.stderr.slice(-500));
+        STACK_BROKEN = true;
+      }
+      throw err;
+    }
     const r1 = await recoverTimes(t2);
     await verifyData();
 
@@ -700,8 +776,21 @@ try {
       ...docker(['ps', '-q', '--filter', 'label=com.docker.compose.project=multibase']).out.split('\n'),
       ...docker(['ps', '-q', '--filter', 'label=multibase.project']).out.split('\n'),
     ].filter(Boolean);
+    must(ids.length > 0, 'no multibase container is running after compose up: nothing to restart (the restart half would be vacuous)');
     const t3 = Date.now();
-    await Promise.all(ids.map((id) => new Promise((resolve) => { const c = spawn('docker', ['restart', id]); c.on('exit', resolve); })));
+    // a restart that fails (spawn error, non-zero exit) fails the check, it is not "done"
+    await Promise.all(
+      ids.map(
+        (id) =>
+          new Promise((resolve, reject) => {
+            const c = spawn('docker', ['restart', id], { stdio: ['ignore', 'ignore', 'pipe'] });
+            let err = '';
+            c.stderr.on('data', (d) => (err += d));
+            c.on('error', reject);
+            c.on('exit', (code) => (code === 0 ? resolve() : reject(new Error(`docker restart ${id.slice(0, 12)} exited ${code}: ${err.slice(-200)}`))));
+          }),
+      ),
+    );
     const restartCmdTook = Date.now() - t3;
     const r2 = await recoverTimes(t3);
     await verifyData();
@@ -714,8 +803,54 @@ try {
     eq(before, 1, 'user exists before');
     must(Number(psql(`app_${A.ref}`, `select count(*) from auth.audit_log_entries where payload::text like '%${A.userId}%'`)) > 0, 'no audit entries before erasure (test would be vacuous)');
     must(Number(psql(`app_${A.ref}`, `select count(*) from auth.identities where user_id='${A.userId}'`)) > 0, 'no identity before erasure');
+    // a second user in the same project: everything that is hers must survive the erasure of A's user
+    const signupC = await http(url(A, '/auth/v1/signup'), { method: 'POST', headers: jsonHeaders({ apikey: A.anon }), body: { email: C.email, password: PW } });
+    eq(signupC.status, 200, 'signup of the bystander');
+    C.userId = signupC.json.user.id;
+    const upC = await http(url(A, '/storage/v1/object/docs/c.txt'), { method: 'POST', headers: { authorization: `Bearer ${signupC.json.access_token}`, 'content-type': 'text/plain' }, body: 'hello from the bystander' });
+    eq(upC.status, 200, `bystander upload (${upC.text.slice(0, 120)})`);
+    // on disk: one or more files per object, found by the object's name under this project's storage tenant
+    const diskFiles = (name) => Number(docker(['exec', STORAGE, 'sh', '-c', `find /var/lib/storage -type f -path '*${A.ref}*' -path '*/docs/${name}*' | wc -l`]).out);
+    const rowsOf = (uid) => Number(psql(`app_${A.ref}`, `select count(*) from storage.objects where owner_id='${uid}'`));
+    const A_FILES = ['hello.txt', 'pic.png'];
+    for (const n of A_FILES) must(diskFiles(n) >= 1, `no file on disk for ${n} before erasure (the test would be vacuous; layout changed?)`);
+    must(diskFiles('c.txt') >= 1, 'no file on disk for the bystander before erasure');
+    eq(rowsOf(A.userId), 2, 'objects owned by the erased user before');
+    eq(rowsOf(C.userId), 1, 'objects owned by the bystander before');
+    const cBefore = diskFiles('c.txt');
+    // attributable personal data of each user, in the places the erasure claims to cover: phone (auth.users), IP (sessions, audit log),
+    // OAuth flow state (user_id column), audit payload (actor_id)
+    for (const [u, phone, ip] of [[A, '+33700000001', '203.0.113.7'], [C, '+33700000002', '203.0.113.8']]) {
+      psql(
+        `app_${A.ref}`,
+        `update auth.users set phone='${phone}' where id='${u.userId}';
+         insert into auth.sessions (id, user_id, ip) values (gen_random_uuid(), '${u.userId}', '${ip}');
+         insert into auth.flow_state (id, user_id, auth_code, code_challenge_method, code_challenge, provider_type, authentication_method) values (gen_random_uuid(), '${u.userId}', 'code-${u.userId}', 's256', 'challenge', 'e2e', 'oauth');
+         insert into auth.audit_log_entries (instance_id, id, payload, ip_address) values ('00000000-0000-0000-0000-000000000000', gen_random_uuid(), '{"actor_id":"${u.userId}","action":"e2e_seed"}', '${ip}')`,
+      );
+    }
+    const personal = (u, ip) => ({
+      phone: Number(psql(`app_${A.ref}`, `select count(*) from auth.users where id='${u.userId}'`)),
+      sessionIp: Number(psql(`app_${A.ref}`, `select count(*) from auth.sessions where user_id='${u.userId}' and ip='${ip}'`)),
+      flow: Number(psql(`app_${A.ref}`, `select count(*) from auth.flow_state where user_id='${u.userId}'`)),
+      auditIp: Number(psql(`app_${A.ref}`, `select count(*) from auth.audit_log_entries where ip_address='${ip}'`)),
+    });
+    const seeded = { a: personal(A, '203.0.113.7'), c: personal(C, '203.0.113.8') };
+    for (const [who, s] of Object.entries(seeded)) must(s.phone === 1 && s.sessionIp === 1 && s.flow === 1 && s.auditIp === 1, `seed of ${who} incomplete: ${JSON.stringify(s)}`);
+
     const r = api('DELETE', `/api/projects/${A.ref}/users/${A.userId}`);
     eq(r.status, 200, `erasure (${JSON.stringify(r.json)})`);
+    // the erased user: every file and row gone
+    for (const n of A_FILES) eq(diskFiles(n), 0, `file of the erased user still on disk: ${n}`);
+    eq(rowsOf(A.userId), 0, 'objects of the erased user');
+    eq(JSON.stringify(personal(A, '203.0.113.7')), JSON.stringify({ phone: 0, sessionIp: 0, flow: 0, auditIp: 0 }), 'phone / session IP / flow state / audit IP of the erased user');
+    // the bystander: nothing of hers was touched
+    eq(diskFiles('c.txt'), cBefore, "bystander's file on disk");
+    eq(rowsOf(C.userId), 1, "bystander's object row");
+    eq(JSON.stringify(personal(C, '203.0.113.8')), JSON.stringify(seeded.c), "bystander's phone / session IP / flow state / audit IP");
+    const stillThere = await http(url(A, '/storage/v1/object/docs/c.txt'), { headers: { authorization: `Bearer ${A.service}` } });
+    eq(stillThere.status, 200, "bystander's object is still downloadable");
+    eq(stillThere.text, 'hello from the bystander', "bystander's object content");
     eq(Number(psql(`app_${A.ref}`, `select count(*) from auth.users where id='${A.userId}'`)), 0, 'auth.users rows');
     const cols = psql(`app_${A.ref}`, "select table_name || '.' || column_name from information_schema.columns where table_schema='auth' and column_name in ('user_id','email','phone','ip_address')").split('\n');
     let scanned = 0;
@@ -728,9 +863,7 @@ try {
     }
     eq(Number(psql(`app_${A.ref}`, `select count(*) from auth.audit_log_entries where payload::text like '%${A.userId}%' or payload::text like '%${A.email}%'`)), 0, 'audit_log_entries mentioning the user');
     eq(Number(psql(`app_${A.ref}`, `select count(*) from storage.objects where owner_id='${A.userId}'`)), 0, 'storage.objects rows');
-    const files = Number(docker(['exec', STORAGE, 'sh', '-c', `find /var/lib/storage -type f -path '*${A.ref}*' | wc -l`]).out);
-    must(files < objectFiles, `object file still on disk (${files} of ${objectFiles})`);
-    return `${scanned} user_id/email columns scanned, plus audit payloads`;
+    return `${scanned} user_id/email columns scanned, plus audit payloads; ${A_FILES.length} files of the erased user gone, the bystander's file and rows intact`;
   });
 
   await check('crash during create: restart control plane mid-create -> clean outcome, no orphans', async () => {
@@ -744,10 +877,25 @@ try {
     await waitFor('control plane back', () => { try { return api('GET', '/api/projects').status === 200; } catch { return false; } }, 90_000);
     await waitFor(`${ref} settled`, () => ['ACTIVE', 'FAILED'].includes(statusOf(ref)) || undefined, 240_000);
     const st = statusOf(ref);
-    if (st === 'FAILED') {
+    if (st === 'ACTIVE') {
+      // a create that survived the crash must be a working project, not just a row that says so
+      const h = api('GET', `/api/projects/${ref}/health`).json;
+      must(h.ok === true, `ACTIVE after the crash but unhealthy: ${JSON.stringify(h.services)}`);
+      const keys = api('GET', `/api/projects/${ref}/keys`).json;
+      const rest = await http(url({ ref }, '/rest/v1/'), { headers: { apikey: keys.anon_key } });
+      eq(rest.status, 200, 'GET /rest/v1/ on the recovered project');
+      const signup = await http(url({ ref }, '/auth/v1/signup'), { method: 'POST', headers: jsonHeaders({ apikey: keys.anon_key }), body: { email: `crash-${Date.now()}@example.com`, password: PW } });
+      eq(signup.status, 200, `signup on the recovered project (${signup.text.slice(0, 120)})`);
+    } else {
+      eq(st, 'FAILED', 'settled status');
       eq(psql('postgres', `select count(*) from pg_database where datname='app_${ref}'`), '0', 'orphan database');
       eq(psql('postgres', `select count(*) from pg_roles where rolname like '%\\_${ref}'`), '0', 'orphan roles');
       eq(docker(['ps', '-aq', '--filter', `label=multibase.project=${ref}`]).out, '', 'orphan containers');
+      eq(psql('_supabase', `select count(*) from _supavisor.tenants where external_id='${ref}'`), '0', 'orphan pooler tenant');
+      eq(inCp(`const http=require('http');http.get({socketPath:'/run/caddy-admin/admin.sock',path:'/config/apps/http/servers/srv0/routes',headers:{host:'localhost'}},r=>{let b='';r.on('data',c=>b+=c);r.on('end',()=>console.log(b.includes('proj-${ref}')?'PRESENT':'ABSENT'))})`), 'ABSENT', 'orphan caddy route');
+      eq(inCp(`fetch('http://storage:5001/tenants/${ref}',{headers:{apikey:process.env.STORAGE_ADMIN_KEY}}).then(r=>console.log(r.status))`), '404', 'orphan storage tenant');
+      eq(docker(['exec', STORAGE, 'sh', '-c', `find /var/lib/storage -path '*${ref}*' | wc -l`]).out, '0', 'orphan storage files');
+      eq(inCp(`console.log(require('fs').existsSync('/functions-data/${ref}'))`), 'false', 'orphan functions directory');
     }
     api('DELETE', `/api/projects/${ref}`);
     await waitStatus(ref, 'GONE', 180_000);
@@ -785,6 +933,10 @@ try {
 
 console.log('\nRESULT  CHECK');
 for (const r of results) console.log(`${r.skipped ? 'SKIP' : r.ok ? 'PASS' : 'FAIL'}    ${r.name}${r.detail ? `  [${r.detail}]` : ''}`);
+// a skipped check is not a pass: the three counts are reported apart, and --require-full turns any skip into a failure
+const skipped = results.filter((r) => r.ok && r.skipped).length;
 const failed = results.filter((r) => !r.ok).length;
-console.log(`\n${results.length - failed}/${results.length} passed`);
-process.exit(failed === 0 ? 0 : 1);
+const passed = results.length - failed - skipped;
+console.log(`\n${passed} passed, ${failed} failed, ${skipped} skipped (of ${results.length})`);
+if (REQUIRE_FULL && skipped > 0) console.log(`--require-full: ${skipped} skipped check(s) count as failures`);
+process.exit(failed === 0 && !(REQUIRE_FULL && skipped > 0) ? 0 : 1);

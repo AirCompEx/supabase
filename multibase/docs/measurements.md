@@ -65,3 +65,10 @@ Creating a project with every service (auth, rest, storage, functions, pooler te
 ## Scale (10 and 20 projects)
 
 Skipped by the owner for this round; not measured, and no comparison with 20 stock stacks is made here.
+
+## Review round 2026-12-12 (measured notes)
+
+- `dash_<ref>` -> `SET ROLE postgres`: after `REVOKE pg_signal_backend FROM postgres` and `ALTER ROLE postgres NOCREATEDB NOCREATEROLE NOREPLICATION`, `pg_terminate_backend` on another project's session, `CREATE ROLE` and `CREATE DATABASE` are refused; table + RLS + policy + function in `public` still work (e2e check "dash_<ref> -> SET ROLE postgres").
+- Realtime v2.181.0 with a non-superuser `DB_USER` that owns its database and `_realtime` schema: migrations ran (4 tables created) and the endpoint came up; throwaway role and database, dropped afterwards. Not applied to the live stack (see README, "Reviewed and accepted").
+- `caddy hash-password` reads the password from stdin when it is not a terminal (caddy:2.11.9): the hash authenticated the password in a throwaway Caddy `basic_auth`, with and without the trailing newline.
+- Storage-api v1.96.0: an unknown tenant answers HTTP 400 `{"error":"TenantNotFound","message":"Missing tenant config for tenant <id>"}`; this exact answer is the only one purge treats as "nothing to delete".

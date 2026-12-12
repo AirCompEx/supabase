@@ -136,6 +136,18 @@ export class Provisioner {
     return row;
   }
 
+  // Deploys a function under the same lock as delete/pause/resume (teardown, which removes the project's source directory, runs under
+  // it too), so the status check and the write are one step: a DELETE accepted meanwhile cannot have its source dir recreated by a
+  // PUT that already passed the check, and the PUT cannot answer success for a project that is going away.
+  deployFunction(ref: string, name: string, source: string): Promise<void> {
+    return this.locked(ref, async () => {
+      const row = await this.require(ref);
+      if (row.functions === 'off') throw new ConflictError('this project was created without Edge Functions');
+      if (row.status !== 'ACTIVE') throw new ConflictError(`project is ${row.status}; deploy needs an ACTIVE project`);
+      await this.deps.functionsStore.put(ref, name, source);
+    });
+  }
+
   background(ref: string, what: string, fn: () => Promise<void>): void {
     void this.locked(ref, fn).catch((err: unknown) => console.error(`[provision] ${what} ${ref} failed: ${err instanceof Error ? err.stack : String(err)}`));
   }
@@ -158,17 +170,37 @@ export class Provisioner {
     }
   }
 
+  // Waits between the attempts of a completion write (4 attempts in all); a field so a test can zero them.
+  completionRetryMs: number[] = [250, 1000, 3000];
+
+  // A transient registry error on a completion write must not strand the row in PAUSING/RESUMING: retry a few times with backoff.
+  // Still failing: the error surfaces, the row keeps its transitional status, and recoverStuck (reconcile.ts) re-runs the sequence.
+  private async retried<T>(what: string, fn: () => Promise<T>): Promise<T> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await fn();
+      } catch (e) {
+        const wait = this.completionRetryMs[attempt];
+        if (wait === undefined) throw e;
+        console.error(`[provision] ${what} failed (${e instanceof Error ? e.message : String(e)}); retrying in ${wait} ms`);
+        await sleep(wait);
+      }
+    }
+  }
+
   // A failed pause/resume must not strand the row in a transitional status (the API refuses every lifecycle call in those). It goes
-  // back to the status it came from, after a best-effort undo of the partial work so the runtime matches the status again; the next
-  // reconcile pass and a retry converge anyway because every step is idempotent. The error is rethrown for the caller to log.
+  // back to the status it came from, after an undo of the partial work so the runtime matches the status again. If the undo itself
+  // fails the runtime is in an unknown state, so no stable status is claimed: the row keeps its transitional status and recoverStuck
+  // runs the sequence again (every step is idempotent). The error is rethrown by the caller for the log.
   private async settleBack(ref: string, from: Status, to: Status, undo: (row: ProjectRow) => Promise<void>): Promise<void> {
     try {
       const row = await this.deps.registry.get(ref);
       if (row && row.status === from) await undo(row);
     } catch (e) {
-      console.error(`[provision] undoing the partial ${from} of ${ref}: ${e instanceof Error ? e.message : String(e)}`);
+      console.error(`[provision] undoing the partial ${from} of ${ref} failed, keeping ${from}: ${e instanceof Error ? e.message : String(e)}`);
+      return;
     }
-    await this.deps.registry.setStatusIf(ref, from, to);
+    await this.retried(`settling ${ref} back to ${to}`, () => this.deps.registry.setStatusIf(ref, from, to));
   }
 
   async runPause(ref: string): Promise<void> {
@@ -179,7 +211,7 @@ export class Provisioner {
       await this.settleBack(ref, 'PAUSING', 'ACTIVE', (r) => this.ensureRuntime(r, this.deps.registry.secretsOf(r)));
       throw err;
     }
-    await this.deps.registry.setStatusIf(ref, 'PAUSING', 'PAUSED');
+    await this.retried(`completing pause of ${ref}`, () => this.deps.registry.setStatusIf(ref, 'PAUSING', 'PAUSED'));
   }
 
   async runResume(ref: string): Promise<void> {
@@ -192,7 +224,7 @@ export class Provisioner {
       await this.settleBack(ref, 'RESUMING', 'PAUSED', (r) => this.stopRuntime(r));
       throw err;
     }
-    await this.deps.registry.setStatusIf(ref, 'RESUMING', 'ACTIVE');
+    await this.retried(`completing resume of ${ref}`, () => this.deps.registry.setStatusIf(ref, 'RESUMING', 'ACTIVE'));
   }
 
   async runDelete(ref: string): Promise<void> {

@@ -96,8 +96,15 @@ describe('db/ SQL files', () => {
 
   it('makes the seven stock login roles NOLOGIN and keeps supabase_admin and pgbouncer', () => {
     const stmts = readSqlStatements(new URL('../../db/hardening.sql', import.meta.url));
-    expect(stmts).toHaveLength(7);
+    expect(stmts.filter((s) => /NOLOGIN$/.test(s))).toHaveLength(7);
     expect(stmts.join('\n')).not.toMatch(/supabase_admin|pgbouncer/);
+  });
+
+  // dash_<ref> is a member of postgres: whatever postgres can do cluster-wide, every project owner can do to the other projects
+  it('strips postgres of the cluster-wide powers its dash_<ref> members inherit through SET ROLE', () => {
+    const stmts = readSqlStatements(new URL('../../db/hardening.sql', import.meta.url));
+    expect(stmts).toContain('REVOKE pg_signal_backend FROM postgres');
+    expect(stmts).toContain('ALTER ROLE postgres NOCREATEDB NOCREATEROLE NOREPLICATION');
   });
 
   it('declares the registry exactly as spec 5.3 with RLS enabled and no policy', () => {

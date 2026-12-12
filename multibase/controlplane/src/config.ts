@@ -11,6 +11,8 @@ export interface Config {
   storageAdminKey: string;
   domain: string;
   prune: boolean;
+  // minutes a row may sit in PAUSING/RESUMING before the periodic recovery runs its sequence again
+  stuckMinutes: number;
   realtimeEnabled: boolean;
   realtimeApiJwtSecret: string;
   supavisorApiJwtSecret: string;
@@ -32,6 +34,14 @@ function required(env: NodeJS.ProcessEnv, name: string): string {
   return v;
 }
 
+function positiveNumber(env: NodeJS.ProcessEnv, name: string, fallback: number): number {
+  const raw = env[name];
+  if (raw === undefined || raw === '') return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) throw new Error(`${name} must be a positive number`);
+  return n;
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const masterKey = Buffer.from(required(env, 'MULTIBASE_MASTER_KEY'), 'base64');
   if (masterKey.length !== 32) throw new Error('MULTIBASE_MASTER_KEY must be 32 bytes, base64-encoded');
@@ -51,6 +61,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     storageAdminKey: required(env, 'STORAGE_ADMIN_KEY'),
     domain,
     prune: env['MULTIBASE_RECONCILE_PRUNE'] === '1',
+    stuckMinutes: positiveNumber(env, 'MULTIBASE_STUCK_MINUTES', 2),
     realtimeEnabled,
     realtimeApiJwtSecret: realtimeEnabled ? required(env, 'REALTIME_API_JWT_SECRET') : '',
     supavisorApiJwtSecret: env['SUPAVISOR_API_JWT_SECRET'] ?? '',

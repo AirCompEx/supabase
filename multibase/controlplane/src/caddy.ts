@@ -110,7 +110,15 @@ export function pausedRoute(ref: string, host: string): CaddyRoute {
   return {
     '@id': routeId(ref),
     match: [{ host: [host] }],
-    handle: [{ handler: 'static_response', status_code: 503, headers: { 'Retry-After': ['30'] }, body: 'project paused' }],
+    // same CORS as a live project (README): a browser app must be able to read the 503 and its Retry-After, and a preflight is answered
+    // 204 by the gateway like on an active project, instead of surfacing as an opaque CORS failure
+    handle: [
+      corsHandler(),
+      {
+        handler: 'subroute',
+        routes: [preflightRoute(), { handle: [{ handler: 'static_response', status_code: 503, headers: { 'Retry-After': ['30'] }, body: 'project paused' }] }],
+      },
+    ],
     terminal: true,
   };
 }

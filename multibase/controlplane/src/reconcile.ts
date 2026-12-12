@@ -106,6 +106,32 @@ export async function reconcile(p: Provisioner): Promise<void> {
   }
 }
 
+// Periodic recovery of a row left in PAUSING/RESUMING (a transient registry error after the work was done, or an undo that failed):
+// the status is only changed by a sequence running under the project lock, so once the lock is ours and the row is still transitional
+// and not recently touched, no sequence owns it any more and it is run again. Every step is idempotent and failure-safe (settleBack).
+// Returns the refs it re-ran. `minAgeMs`: how long a row may sit in the status before this takes it (config stuckMinutes).
+export async function recoverStuck(p: Provisioner, minAgeMs: number, now: () => number = Date.now): Promise<string[]> {
+  const { registry } = p.deps;
+  const old = (r: { updated_at: Date }): boolean => now() - r.updated_at.getTime() >= minAgeMs;
+  const rerun: string[] = [];
+  for (const listed of await registry.list()) {
+    if ((listed.status !== 'PAUSING' && listed.status !== 'RESUMING') || !old(listed)) continue;
+    await p
+      .locked(listed.ref, async () => {
+        // the listing is old: whoever held the lock may have finished it (or the project was deleted) meanwhile
+        const row = await registry.get(listed.ref);
+        if (!row || row.status !== listed.status || !old(row)) return;
+        log(`${row.ref} has been ${row.status} for over ${Math.round(minAgeMs / 1000)} s with nothing running: finishing`);
+        // touch updated_at first, so a sequence that keeps failing is retried every minAgeMs and not on every tick
+        await registry.setStatusIf(row.ref, row.status, row.status);
+        rerun.push(row.ref);
+        await (row.status === 'PAUSING' ? p.runPause(row.ref) : p.runResume(row.ref));
+      })
+      .catch((e: unknown) => console.error(`[reconcile] stuck ${listed.status} ${listed.ref}: ${e instanceof Error ? e.message : String(e)}`));
+  }
+  return rerun;
+}
+
 // Supavisor has no list endpoint; its tenants live in its own metadata database
 export async function poolerTenantIds(p: Provisioner): Promise<Set<string>> {
   const tenants = await p.deps.db.asAdmin('_supabase', (c) => c.query<{ external_id: string }>('SELECT external_id FROM _supavisor.tenants'));

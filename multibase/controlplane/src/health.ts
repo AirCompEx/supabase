@@ -69,7 +69,8 @@ export class HealthChecker {
   // postgrest --ready refuses the 0.0.0.0 listener the gateway needs, so PostgREST is probed through Caddy: this also proves the route.
   private async restProbe(row: ProjectRow): Promise<string> {
     if (!(await this.docker.isRunning(restName(row.ref)))) throw new Error('container not running');
-    const res = await httpCall({ host: 'caddy', port: 80, path: '/rest/v1/', headers: { host: projectHost(this.cfg, row.ref) }, timeoutMs: 5000 });
+    // status only: the body is the tenant's whole OpenAPI document, which can be megabytes and is never needed here
+    const res = await httpCall({ host: 'caddy', port: 80, path: '/rest/v1/', headers: { host: projectHost(this.cfg, row.ref) }, timeoutMs: 5000, discardBody: true });
     if (res.status !== 200) throw new Error(`GET /rest/v1/ answered ${res.status}`);
     return 'healthy';
   }
@@ -77,12 +78,32 @@ export class HealthChecker {
   // The router answers 401 without a JWT; any answer below 500 through Caddy proves container, router and route.
   private async functionsProbe(row: ProjectRow): Promise<string> {
     if (!(await this.docker.isRunning(functionsName(row.ref)))) throw new Error('container not running');
-    const res = await httpCall({ host: 'caddy', port: 80, path: '/functions/v1/', headers: { host: projectHost(this.cfg, row.ref) }, timeoutMs: 5000 });
+    const res = await httpCall({ host: 'caddy', port: 80, path: '/functions/v1/', headers: { host: projectHost(this.cfg, row.ref) }, timeoutMs: 5000, maxBytes: 16 * 1024 });
     if (res.status >= 500 || res.status === 404 && res.body === 'not found') throw new Error(`GET /functions/v1/ answered ${res.status}`);
     return 'healthy';
   }
 
-  async check(row: ProjectRow, secrets: ProjectSecrets): Promise<Health> {
+  // Concurrent checks of one project share a single in-flight run, and its result is reused for CACHE_MS after it finished, so a
+  // dashboard polling (or a hostile client hammering) /health cannot multiply the probes: at most one set per project per window.
+  // The key carries the status and service flags, so a lifecycle change is never answered with the answer of the old state.
+  private readonly inflight = new Map<string, { key: string; promise: Promise<Health>; doneAt?: number }>();
+  static readonly CACHE_MS = 2000;
+  now: () => number = Date.now;
+
+  check(row: ProjectRow, secrets: ProjectSecrets): Promise<Health> {
+    const key = `${row.status}|${row.storage}|${row.realtime}|${row.functions}|${row.pooler}`;
+    const hit = this.inflight.get(row.ref);
+    if (hit && hit.key === key && (hit.doneAt === undefined || this.now() - hit.doneAt < HealthChecker.CACHE_MS)) return hit.promise;
+    const entry: { key: string; promise: Promise<Health>; doneAt?: number } = { key, promise: this.run(row, secrets) };
+    entry.promise.then(() => void (entry.doneAt = this.now()), () => {
+      // a run that threw must not be served again: drop it so the next call probes afresh
+      if (this.inflight.get(row.ref) === entry) this.inflight.delete(row.ref);
+    });
+    this.inflight.set(row.ref, entry);
+    return entry.promise;
+  }
+
+  private async run(row: ProjectRow, secrets: ProjectSecrets): Promise<Health> {
     const ref = row.ref;
     const [database, auth, rest, storage, realtimeProbe, poolerProbe, functionsProbe] = await Promise.all([
       probe(() =>
@@ -97,7 +118,9 @@ export class HealthChecker {
         ? Promise.resolve(undefined)
         : probe(async () => {
             if (!(await this.storage.hasTenant(ref))) throw new Error('tenant not registered');
-            return 'tenant registered';
+            // registration lives in the admin service (5001); objects are served by the data service (5000), probed on its own /status
+            if (!(await this.storage.available())) throw new Error('storage data service does not answer /status with 2xx');
+            return 'tenant registered, data service up';
           }),
       row.realtime === 'off'
         ? Promise.resolve(undefined)

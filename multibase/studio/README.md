@@ -6,7 +6,7 @@ Spec: `docs/superpowers/specs/2026-12-11-multibase-design.md` section 6.
 | What | Where |
 |---|---|
 | Pinned upstream | `UPSTREAM_SHA` = `9778232496f9f96133d56b914eaa6ce0616fe955` (supabase/supabase, 2026-12-11; Studio is TanStack Start + Vite + Nitro) |
-| Patches to upstream files | `patches/0001..0003` (`git apply`) |
+| Patches to upstream files | `patches/0001..0004` (`git apply`) |
 | New files (no merge conflicts) | `overlay/` (copied over the tree) |
 | Image | `Dockerfile` (fetches the pinned commit, applies both, then builds with upstream's own stages) |
 | Compose + Caddy | merged into `../compose.yaml` (`meta`, `studio`) and `../caddy/Caddyfile`; `compose.studio.yaml` is the historical snippet |
@@ -47,7 +47,7 @@ Added with the integration (the control plane implements them, the mock mirrors 
 - SQL snippets are one folder for all projects (upstream stores them in a single directory); not per project.
 - `readOnly` pg-meta callers (AI assistant, MCP) get a session defaulting to read-only transactions, not a separate role. Read-only is a convenience, the boundary is the per-project role: the SQL text can switch the default off, and `dash_<ref>` has full access to its own database (the owner has the SQL editor anyway). A stricter read-only role would be a separate `dash_ro_<ref>` role, not built.
 - Edge Functions (the page shows the stock self-hosted hint, not the project's functions: deploy through the control plane API), logs/analytics, branching, billing, usage and Database > Backups ("Failed to retrieve scheduled backups": multibase has no backups) are not wired. The Realtime inspector works (it joins the project's own Realtime tenant).
-- The AI assistant / MCP route (`/api/mcp`, `/api/ai/*`) still use single-project constants and are not project-aware.
+- AI routes (`/api/ai/code/complete`, `/api/ai/sql/generate-v4`) take the project from `body.projectRef` (validated: 10 lowercase letters, known to the control plane, else 400/404) and run inside its context (patch 0004, overlay `multibase/ai-project.ts`). `/api/mcp` has no ref contract and answers 501 "MCP project selection is not supported in multibase mode". Type generation (`/api/v1/projects/<ref>/types/typescript`) builds pg-meta's connection from the validated project and overrides any caller-supplied `x-connection-encrypted`.
 - Stock Studio runs SQL on any POST to `/api/platform/pg-meta/<ref>/query` with no CSRF check (upstream behaviour), and a browser re-sends the cached Basic credentials cross-site. `caddy/Caddyfile` therefore refuses EVERY non-GET/HEAD/OPTIONS request on `studio.<domain>` with 403 when `Sec-Fetch-Site` is `cross-site` or `same-site`, or when that header is absent and `Origin` is not this host (checked before the login, so `scripts/test-e2e.mjs` tests it without the password). Requests with neither header (curl, scripts) pass on to the login. The overlay routes keep their own `rejectCrossSite` as a second layer. Studio on a published test port bypasses Caddy: do not publish it.
 - A paused project keeps its database, but the control plane serves `/connection` for ACTIVE projects only, so the dashboard's database tools are off while paused (the project home says so); the API answers 503.
 

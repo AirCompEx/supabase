@@ -164,8 +164,9 @@ export async function buildServer(p: Provisioner): Promise<FastifyInstance> {
         const source = typeof req.body === 'string' ? req.body : '';
         if (source.trim() === '') return reply.code(400).send({ error: 'send the function source as the request body (content-type text/plain)', code: 'bad_request' });
         const row = await functionsRow(ref);
+        // fast refusal while a create/pause is running; the authoritative check is repeated under the project lock by deployFunction
         if (row.status !== 'ACTIVE') throw new ConflictError(`project is ${row.status}; deploy needs an ACTIVE project`);
-        await p.deps.functionsStore.put(ref, name, source);
+        await p.deployFunction(ref, name, source);
         return { name, bytes: Buffer.byteLength(source), url: `http://${projectHost(cfg, ref)}/functions/v1/${name}` };
       });
 

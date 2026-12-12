@@ -1,0 +1,106 @@
+diff --git a/apps/studio/lib/api/self-hosted/generate-types.ts b/apps/studio/lib/api/self-hosted/generate-types.ts
+index f3b33e67..5641f56c 100644
+--- a/apps/studio/lib/api/self-hosted/generate-types.ts
++++ b/apps/studio/lib/api/self-hosted/generate-types.ts
+@@ -1,5 +1,7 @@
++import { getMultibaseConnectionString } from '../multibase/connection'
++import { isMultibase } from '../multibase/controlplane'
+ import { DEFAULT_EXPOSED_SCHEMAS } from './constants'
+-import { assertSelfHosted } from './util'
++import { assertSelfHosted, encryptString } from './util'
+ import { fetchGet } from '@/data/fetchers'
+ import { PG_META_URL } from '@/lib/constants'
+ import type { StudioError } from '@/lib/errors/studio-errors'
+@@ -36,9 +38,22 @@ export async function generateTypescriptTypes({
+   // Note the param is `included_schemas` (plural) — pg-meta treats a non-empty list
+   // as a strict allowlist; the singular spelling is silently ignored (includes all).
+   const includedSchemas = schemas ? encodeURIComponent(schemas.join(',')) : DEFAULT_EXPOSED_SCHEMAS
++  // multibase: pg-meta is shared, so the database it introspects is chosen ONLY by this header. It is built from the validated
++  // project of this request (the same way self-hosted/query.ts does) and replaces whatever x-connection-encrypted the caller sent,
++  // which would otherwise be forwarded as is and point the generator at another database.
++  let requestHeaders = headers
++  if (isMultibase()) {
++    // a plain object with lower-cased names (fetchGet spreads its headers; a Headers instance would spread to nothing, and a
++    // differently-cased caller header would otherwise survive next to ours)
++    const withConnection = Object.fromEntries(new Headers(headers).entries())
++    withConnection['x-connection-encrypted'] = encryptString(
++      await getMultibaseConnectionString({ readOnly: true })
++    )
++    requestHeaders = withConnection
++  }
+   const response = await fetchGet<GenerateTypescriptTypesResult>(
+     `${PG_META_URL}/generators/typescript?included_schemas=${includedSchemas}`,
+-    { headers }
++    { headers: requestHeaders }
+   )
+ 
+   return response
+diff --git a/apps/studio/routes/api/ai/code/complete.ts b/apps/studio/routes/api/ai/code/complete.ts
+index c0061323..6469858c 100644
+--- a/apps/studio/routes/api/ai/code/complete.ts
++++ b/apps/studio/routes/api/ai/code/complete.ts
+@@ -25,6 +25,7 @@ import {
+ } from '@/lib/ai/prompts'
+ import { parseJsonBody } from '@/lib/api/apiHelpers'
+ import { createApiHandlers, type ApiHandlerContext } from '@/lib/api/apiWrapper'
++import { withBodyProjectRef } from '@/lib/api/multibase/ai-project'
+ import { executeQuery } from '@/lib/api/self-hosted/query'
+ 
+ const pgMetaSchemasList = pgMeta.schemas.list()
+@@ -349,6 +350,7 @@ async function handlePost({ request }: ApiHandlerContext) {
+ 
+ export const Route = createFileRoute('/api/ai/code/complete')({
+   server: {
+-    handlers: createApiHandlers({ POST: handlePost }, { withAuth: true }),
++    // multibase: no $ref in the path, so the project comes from body.projectRef (see multibase/ai-project.ts)
++    handlers: createApiHandlers({ POST: withBodyProjectRef(handlePost) }, { withAuth: true }),
+   },
+ })
+diff --git a/apps/studio/routes/api/ai/sql/generate-v4.ts b/apps/studio/routes/api/ai/sql/generate-v4.ts
+index 01948e37..5b9b6ef2 100644
+--- a/apps/studio/routes/api/ai/sql/generate-v4.ts
++++ b/apps/studio/routes/api/ai/sql/generate-v4.ts
+@@ -29,6 +29,7 @@ import { getTools } from '@/lib/ai/tools'
+ import { encodeNotebookToolError } from '@/lib/ai/tools/notebook-tool-error'
+ import { parseJsonBody } from '@/lib/api/apiHelpers'
+ import { createApiHandlers, type ApiHandlerContext } from '@/lib/api/apiWrapper'
++import { withBodyProjectRef } from '@/lib/api/multibase/ai-project'
+ import { executeQuery } from '@/lib/api/self-hosted/query'
+ import { getBasePathURL } from '@/lib/helpers'
+ import { trustedUserEmail } from '@/lib/server/configcat'
+@@ -272,6 +273,7 @@ async function handlePost({ request, claims }: ApiHandlerContext) {
+ 
+ export const Route = createFileRoute('/api/ai/sql/generate-v4')({
+   server: {
+-    handlers: createApiHandlers({ POST: handlePost }, { withAuth: true }),
++    // multibase: no $ref in the path, so the project comes from body.projectRef (see multibase/ai-project.ts)
++    handlers: createApiHandlers({ POST: withBodyProjectRef(handlePost) }, { withAuth: true }),
+   },
+ })
+diff --git a/apps/studio/routes/api/mcp/index.ts b/apps/studio/routes/api/mcp/index.ts
+index b7b8b5b7..29c76931 100644
+--- a/apps/studio/routes/api/mcp/index.ts
++++ b/apps/studio/routes/api/mcp/index.ts
+@@ -5,6 +5,7 @@ import { stripIndent } from 'common-tags'
+ import { z } from 'zod'
+ 
+ import { commaSeparatedStringIntoArray, zBooleanString } from '@/lib/api/apiHelpers'
++import { isMultibase } from '@/lib/api/multibase/controlplane'
+ import { getSelfHostedPlatform } from '@/lib/api/self-hosted/mcp'
+ import { DEFAULT_PROJECT } from '@/lib/constants/api'
+ 
+@@ -37,6 +38,14 @@ const mcpQuerySchema = z.object({
+ })
+ 
+ const POST = async ({ request }: { request: Request }) => {
++  // multibase: the MCP server is bound to one project and this route has no ref contract, so it cannot pick one
++  if (isMultibase()) {
++    return Response.json(
++      { error: 'MCP project selection is not supported in multibase mode' },
++      { status: 501 }
++    )
++  }
++
+   const url = new URL(request.url)
+   const query = Object.fromEntries(url.searchParams.entries())
+   const { error, data } = mcpQuerySchema.safeParse(query)

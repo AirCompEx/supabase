@@ -81,6 +81,11 @@ RUN mkdir -p /srv/apps/studio && \
 # Copy only compiled code and dependencies
 FROM base AS production
 COPY --from=build /srv ./
+# multibase: run as the image's unprivileged `node` user (uid 1000). The only path Studio writes is the SQL snippets folder
+# (SNIPPETS_MANAGEMENT_FOLDER=/snippets, a named volume in compose.yaml); a volume created before this change is root-owned and
+# needs one `chown 1000:1000` (README, "Studio runs as non-root").
+RUN mkdir -p /snippets && chown node:node /snippets
+USER node
 ENV PORT=3000
 EXPOSE 3000
 ENTRYPOINT ["docker-entrypoint.sh"]

@@ -8,7 +8,7 @@ import { newProjectSecrets } from '../src/crypto.js';
 import { auditPurgeRefs, purgeAuditLogs, runAuditPurge } from '../src/erasure.js';
 import { FunctionsStore } from '../src/functions.js';
 import { Provisioner } from '../src/provision.js';
-import { reconcile } from '../src/reconcile.js';
+import { reconcile, recoverStuck } from '../src/reconcile.js';
 import type { ProjectRow, Registry, Status } from '../src/registry.js';
 
 const ref = 'abcdefghij';
@@ -45,18 +45,22 @@ describe('F1: completion transitions never overwrite DELETING', () => {
     const { registry, row } = fakeRegistry('CREATING');
     const p = new Provisioner({ cfg, registry } as never);
     const order: string[] = [];
+    let deleteRan!: () => void;
+    const deleteDone = new Promise<void>((r) => (deleteRan = r));
     vi.spyOn(p, 'ensureRuntime').mockImplementation(async () => {
       await p.delete(ref); // the API accepted a DELETE while the create task runs
-      await tick(20);
     });
     vi.spyOn(p, 'waitHealthy').mockResolvedValue(undefined);
-    vi.spyOn(p, 'runDelete').mockImplementation(async () => void order.push('delete'));
+    vi.spyOn(p, 'runDelete').mockImplementation(async () => {
+      order.push('delete');
+      deleteRan();
+    });
     await p.locked(ref, async () => {
       await p.runCreate(ref);
       order.push('create-done');
       expect(row.status).toBe('DELETING'); // old code: ACTIVE, and a crash here would keep a deleted-by-request project
     });
-    await tick(30);
+    await deleteDone; // the queued teardown runs once the create released the lock
     expect(order).toEqual(['create-done', 'delete']);
   });
 
@@ -131,14 +135,150 @@ describe('F2: a failed pause or resume settles in a stable status', () => {
     expect(row.status).toBe('PAUSED');
   });
 
-  it('the status settles even when the restore itself fails', async () => {
+  it('when the undo itself fails no stable status is claimed: the row keeps PAUSING (route and containers are in an unknown state)', async () => {
     const { registry, row } = fakeRegistry('PAUSING');
     const p = new Provisioner({ cfg, registry } as never);
     vi.spyOn(p, 'stopRuntime').mockRejectedValue(new Error('a'));
     vi.spyOn(p, 'ensureRuntime').mockRejectedValue(new Error('b'));
     vi.spyOn(console, 'error').mockImplementation(() => undefined);
     await expect(p.runPause(ref)).rejects.toThrow('a');
-    expect(row.status).toBe('ACTIVE');
+    expect(row.status).toBe('PAUSING'); // old code: ACTIVE while the route was already removed
+  });
+
+  describe('completion writes survive a transient registry error', () => {
+    // registry whose setStatusIf throws for the first `failures` calls
+    function flaky(status: Status, failures: number) {
+      const f = fakeRegistry(status);
+      const real = f.registry.setStatusIf.bind(f.registry);
+      let left = failures;
+      let calls = 0;
+      (f.registry as unknown as { setStatusIf: unknown }).setStatusIf = async (r: string, from: Status | Status[], to: Status) => {
+        calls++;
+        if (left-- > 0) throw new Error('registry connection reset');
+        return real(r, from, to);
+      };
+      return { ...f, calls: () => calls };
+    }
+    const noWait = (p: Provisioner): void => {
+      p.completionRetryMs = [0, 0, 0];
+    };
+
+    it('PAUSING -> PAUSED is retried', async () => {
+      const f = flaky('PAUSING', 2);
+      const p = new Provisioner({ cfg, registry: f.registry } as never);
+      noWait(p);
+      vi.spyOn(p, 'stopRuntime').mockResolvedValue(undefined);
+      vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      await p.runPause(ref);
+      expect(f.row.status).toBe('PAUSED');
+      expect(f.calls()).toBe(3);
+    });
+
+    it('RESUMING -> ACTIVE is retried', async () => {
+      const f = flaky('RESUMING', 3);
+      const p = new Provisioner({ cfg, registry: f.registry } as never);
+      noWait(p);
+      vi.spyOn(p, 'ensureRuntime').mockResolvedValue(undefined);
+      vi.spyOn(p, 'waitHealthy').mockResolvedValue(undefined);
+      vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      await p.runResume(ref);
+      expect(f.row.status).toBe('ACTIVE');
+    });
+
+    it('the settle-back after a failed pause is retried too', async () => {
+      const f = flaky('PAUSING', 1);
+      const p = new Provisioner({ cfg, registry: f.registry } as never);
+      noWait(p);
+      vi.spyOn(p, 'stopRuntime').mockRejectedValue(new Error('docker stop failed'));
+      vi.spyOn(p, 'ensureRuntime').mockResolvedValue(undefined);
+      vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      await expect(p.runPause(ref)).rejects.toThrow('docker stop failed');
+      expect(f.row.status).toBe('ACTIVE');
+    });
+
+    it('a registry that never recovers surfaces the error and leaves the transitional status for recoverStuck', async () => {
+      const f = flaky('PAUSING', 99);
+      const p = new Provisioner({ cfg, registry: f.registry } as never);
+      noWait(p);
+      vi.spyOn(p, 'stopRuntime').mockResolvedValue(undefined);
+      vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      await expect(p.runPause(ref)).rejects.toThrow('registry connection reset');
+      expect(f.calls()).toBe(4);
+      expect(f.row.status).toBe('PAUSING');
+    });
+  });
+
+  describe('recoverStuck: the periodic finisher of PAUSING/RESUMING rows', () => {
+    const minAge = 120_000;
+    function stuck(status: Status, ageMs: number) {
+      const f = fakeRegistry(status);
+      f.row.updated_at = new Date(1_000_000 - ageMs);
+      const touch = f.registry.setStatusIf.bind(f.registry);
+      // a real UPDATE refreshes updated_at
+      (f.registry as unknown as { setStatusIf: unknown }).setStatusIf = async (r: string, from: Status | Status[], to: Status) => {
+        const ok = await touch(r, from, to);
+        if (ok) f.row.updated_at = new Date(1_000_000);
+        return ok;
+      };
+      const p = new Provisioner({ cfg, registry: f.registry } as never);
+      const pause = vi.spyOn(p, 'runPause').mockResolvedValue(undefined);
+      const resume = vi.spyOn(p, 'runResume').mockResolvedValue(undefined);
+      return { ...f, p, pause, resume };
+    }
+    const now = (): number => 1_000_000;
+
+    it('re-runs a PAUSING row older than the threshold, and RESUMING likewise', async () => {
+      const a = stuck('PAUSING', minAge + 1);
+      expect(await recoverStuck(a.p, minAge, now)).toEqual([ref]);
+      expect(a.pause).toHaveBeenCalledWith(ref);
+      const b = stuck('RESUMING', minAge + 1);
+      expect(await recoverStuck(b.p, minAge, now)).toEqual([ref]);
+      expect(b.resume).toHaveBeenCalledWith(ref);
+    });
+
+    it('leaves a young row (a sequence is probably still running), a stable row, and a row whose lock is held', async () => {
+      const young = stuck('PAUSING', 1000);
+      expect(await recoverStuck(young.p, minAge, now)).toEqual([]);
+      expect(young.pause).not.toHaveBeenCalled();
+      const stable = stuck('ACTIVE', minAge * 10);
+      expect(await recoverStuck(stable.p, minAge, now)).toEqual([]);
+      const held = stuck('PAUSING', minAge * 2);
+      let release!: () => void;
+      let started!: () => void;
+      const running = new Promise<void>((r) => (started = r));
+      const holder = held.p.locked(ref, () => new Promise<void>((r) => { release = r; started(); }));
+      await running;
+      const done = recoverStuck(held.p, minAge, now); // queued behind the lock holder, which is the sequence that owns the row
+      release();
+      await holder;
+      await done;
+      expect(held.pause).toHaveBeenCalledTimes(1); // runs after the holder is done, because the row was still PAUSING and old
+    });
+
+    it('skips a row another sequence finished while recoverStuck waited for the lock', async () => {
+      const s = stuck('PAUSING', minAge * 2);
+      let release!: () => void;
+      let started!: () => void;
+      const running = new Promise<void>((r) => (started = r));
+      const holder = s.p.locked(ref, async () => {
+        await new Promise<void>((r) => { release = r; started(); });
+        s.row.status = 'PAUSED'; // the owner completed
+      });
+      await running;
+      const done = recoverStuck(s.p, minAge, now);
+      release();
+      await holder;
+      await done;
+      expect(s.pause).not.toHaveBeenCalled();
+    });
+
+    it('a failing sequence is logged, not thrown, and its row is touched so it retries after the threshold, not every tick', async () => {
+      const s = stuck('RESUMING', minAge * 2);
+      s.resume.mockRejectedValue(new Error('still down'));
+      vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      expect(await recoverStuck(s.p, minAge, now)).toEqual([ref]);
+      expect(await recoverStuck(s.p, minAge, now)).toEqual([]); // updated_at was refreshed before the attempt
+    });
   });
 
   function recon(status: Status) {

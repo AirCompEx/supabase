@@ -32,6 +32,12 @@ git diff --no-color -- \
   apps/studio/components/layouts/Navigation/LayoutHeader/HomeIcon.tsx \
   'apps/studio/routes/project/$ref/index.tsx' > "$patches/0003-multibase-navigation.patch"
 
+git diff --no-color -- \
+  apps/studio/lib/api/self-hosted/generate-types.ts \
+  apps/studio/routes/api/ai/code/complete.ts \
+  apps/studio/routes/api/ai/sql/generate-v4.ts \
+  apps/studio/routes/api/mcp/index.ts > "$patches/0004-multibase-typegen-ai-mcp.patch"
+
 # new files (overlay): everything untracked
 git ls-files --others --exclude-standard | while IFS= read -r f; do
   mkdir -p "$overlay/$(dirname "$f")"

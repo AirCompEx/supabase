@@ -12,6 +12,12 @@ interface Bucket {
   id: string;
 }
 
+export function isTenantMissing(res: { status: number; body: string }, ref: string): boolean {
+  if (res.status !== 400 && res.status !== 404) return false;
+  const j = parseJson(res.body) as { error?: unknown; message?: unknown } | undefined;
+  return j?.error === 'TenantNotFound' && j.message === `Missing tenant config for tenant ${ref}`;
+}
+
 // Client for the shared multitenant storage-api: admin port 5001 (tenants), data port 5000 (objects).
 export class StorageAdmin {
   constructor(
@@ -37,7 +43,8 @@ export class StorageAdmin {
 
   async available(): Promise<boolean> {
     try {
-      return (await httpCall({ host: 'storage', port: 5000, path: '/status', timeoutMs: 3000 })).status === 200;
+      const { status } = await httpCall({ host: 'storage', port: 5000, path: '/status', timeoutMs: 3000, discardBody: true });
+      return status >= 200 && status < 300;
     } catch {
       return false;
     }
@@ -78,9 +85,13 @@ export class StorageAdmin {
   }
 
   // Empties and deletes every bucket through the API so the file backend removes the object files too.
+  // Fails closed: a failed listing is not an empty project, because the caller deletes the tenant and database right after.
+  // The only answer taken as "nothing to purge" is Storage's own statement that it has no such tenant (measured 2026-12-12 against
+  // storage-api v1.96.0: an unknown tenant is HTTP 400 {"error":"TenantNotFound","message":"Missing tenant config for tenant <id>"};
+  // a malformed host is the same code with "Invalid tenant id", which is a bug of ours and must not pass for "empty").
   async purgeObjects(ref: string, serviceKey: string): Promise<number> {
     const res = await this.data('GET', '/bucket', serviceKey, ref);
-    if (res.status === 404 || res.status === 400) return 0;
+    if (isTenantMissing(res, ref)) return 0;
     if (res.status !== 200) throw new Error(`storage list buckets failed (${res.status}): ${res.body.slice(0, 200)}`);
     const buckets = (parseJson(res.body) as Bucket[] | undefined) ?? [];
     for (const b of buckets) {

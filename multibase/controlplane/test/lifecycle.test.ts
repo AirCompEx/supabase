@@ -73,10 +73,11 @@ describe('pause / resume / delete are check-and-set under the project transition
   it('refuses at once while a long create holds the project lock', async () => {
     const { registry } = fakeRegistry('CREATING');
     const p = new Provisioner({ cfg, registry } as never);
-    const created = p.locked(ref, () => tick(200));
-    const t0 = Date.now();
+    // the "create" holds the lock until the test releases it: if pause() waited for the lock it would never settle (the test would time out)
+    let release!: () => void;
+    const created = p.locked(ref, () => new Promise<void>((r) => (release = r)));
     await expect(p.pause(ref)).rejects.toBeInstanceOf(ConflictError);
-    expect(Date.now() - t0).toBeLessThan(150);
+    release();
     await created;
   });
 });
