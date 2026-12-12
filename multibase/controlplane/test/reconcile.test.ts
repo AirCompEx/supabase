@@ -154,7 +154,7 @@ describe('B1: the startup reconcile is retried until one run succeeds', () => {
 });
 
 // A CREATING or FAILED row left by a crash is dismantled with the same best-effort purge as runCreate's rollback: a purge failure or a
-// missing Storage service must not stop the teardown (nothing retries a FAILED row but the next reconcile). DELETING stays fail-closed.
+// missing Storage service keeps the tenant and database without throwing, and the next start retries the FAILED row. DELETING stays fail-closed.
 describe('reconcile teardown of CREATING / FAILED / DELETING rows', () => {
   const ref = 'abcdefghij';
   function setup(status: string, storage: { available: boolean; purgeFails: boolean }) {
@@ -196,28 +196,40 @@ describe('reconcile teardown of CREATING / FAILED / DELETING rows', () => {
   };
 
   for (const status of ['CREATING', 'FAILED']) {
-    it(`${status}: a failing purge is logged, the tenant is still deleted and the database dropped`, async () => {
-      quiet();
-      const t = setup(status, { available: true, purgeFails: true });
-      await reconcile(t.p);
-      expect(t.calls).toContain('purge');
-      expect(t.calls).toContain('delete tenant');
-      expect(t.calls.some((c) => c.startsWith('sql DROP DATABASE'))).toBe(true);
-      expect(t.moves).toEqual(status === 'CREATING' ? ['CREATING->FAILED'] : []);
-      vi.restoreAllMocks();
-    });
-
-    it(`${status}: Storage unavailable does not throw, the teardown finishes`, async () => {
-      const err = vi.spyOn(console, 'error').mockImplementation(() => undefined);
-      vi.spyOn(console, 'log').mockImplementation(() => undefined);
-      const t = setup(status, { available: false, purgeFails: false });
-      await reconcile(t.p);
-      expect(t.calls.some((c) => c.startsWith('sql DROP DATABASE'))).toBe(true);
-      expect(err.mock.calls.some((c) => String(c[0]).includes('[LOUD]'))).toBe(true);
-      expect(err.mock.calls.some((c) => String(c[0]).startsWith('[reconcile]'))).toBe(false); // nothing was thrown into the per-project catch
-      vi.restoreAllMocks();
-    });
+    for (const [what, storage] of [
+      ['a failing purge', { available: true, purgeFails: true }],
+      ['Storage unavailable', { available: false, purgeFails: false }],
+    ] as const) {
+      it(`${status}: ${what} keeps the tenant and database without throwing`, async () => {
+        const err = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+        vi.spyOn(console, 'log').mockImplementation(() => undefined);
+        const t = setup(status, { ...storage });
+        await reconcile(t.p);
+        expect(t.calls).not.toContain('delete tenant');
+        expect(t.calls.some((c) => c.startsWith('sql DROP'))).toBe(false);
+        expect(t.removed).toEqual([]);
+        expect(t.moves).toEqual(status === 'CREATING' ? ['CREATING->FAILED'] : []);
+        expect(err.mock.calls.some((c) => String(c[0]).includes('[LOUD]'))).toBe(true);
+        expect(err.mock.calls.some((c) => String(c[0]).startsWith('[reconcile]'))).toBe(false); // nothing was thrown into the per-project catch
+        vi.restoreAllMocks();
+      });
+    }
   }
+
+  it('FAILED: the start after Storage recovered purges, then deletes the tenant and drops the database', async () => {
+    quiet();
+    const storage = { available: false, purgeFails: false };
+    const t = setup('FAILED', storage);
+    await reconcile(t.p);
+    expect(t.calls.some((c) => c.startsWith('sql DROP'))).toBe(false);
+    storage.available = true;
+    await reconcile(t.p);
+    const drop = t.calls.findIndex((c) => c.startsWith('sql DROP DATABASE'));
+    expect(t.calls.indexOf('purge')).toBeGreaterThanOrEqual(0);
+    expect(t.calls.indexOf('delete tenant')).toBeGreaterThan(t.calls.indexOf('purge'));
+    expect(drop).toBeGreaterThan(t.calls.indexOf('delete tenant'));
+    vi.restoreAllMocks();
+  });
 
   it('DELETING stays fail-closed: a failing purge keeps the tenant, the database and the row', async () => {
     quiet();

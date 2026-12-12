@@ -184,9 +184,7 @@ export class Provisioner {
       else log(`${ref} create finished but the project is no longer CREATING (delete requested); leaving the status`);
     } catch (err) {
       console.error(`[provision] create ${ref} failed: ${err instanceof Error ? err.message : String(err)}`);
-      // A DELETE accepted while the create ran (status DELETING) owns the teardown: its queued runDelete runs next under this lock and is
-      // fail-closed (a failed purge keeps the tenant and database). A best-effort rollback here could drop the Storage tenant and the
-      // database after a failed purge, and that delete would then find no tenant and orphan the objects. So leave everything in place.
+      // A DELETE accepted while the create ran (status DELETING) owns the teardown: its queued runDelete runs next under this lock.
       const current = await this.deps.registry.get(ref);
       if (current && current.status !== 'CREATING') {
         log(`${ref} create failed but the project is ${current.status} (delete requested); skipping the rollback, the queued delete tears it down`);
@@ -489,25 +487,17 @@ export class Provisioner {
   }
 
   // Reverse of ensureRuntime. Order matters: route, containers, tenant, then DROP DATABASE (fails with sessions open), then roles.
-  // purgeObjects: empty the project's Storage buckets first. A failed lookup or purge stops the teardown (the delete is retried) unless
-  // bestEffort is set: the rollback of a failed create must finish dismantling the project whatever Storage says, so there the failure
-  // is logged loudly and the rest of the teardown still runs (the objects, if any, are then lost with the tenant: say so in the log).
-  // Except when a DELETE was accepted while the rollback ran: its queued teardown is fail-closed, so the tenant and database are left to it.
+  // purgeObjects: empty the project's Storage buckets first. Unless that is confirmed (the lookup or purge failed, or Storage is
+  // unavailable) the teardown stops and keeps the Storage tenant and database, so a later purge can still reach the objects. The failure
+  // is thrown (the delete is retried), except with bestEffort (rollback of a failed create): logged, and the caller goes on to set FAILED.
   async teardown(row: ProjectRow, secrets: ProjectSecrets | undefined, opts: { purgeObjects: boolean; bestEffort?: boolean }): Promise<void> {
     await this.deps.caddy.removeRoute(row.ref);
     await this.deps.docker.remove(authName(row.ref));
     await this.deps.docker.remove(restName(row.ref));
     await this.deps.docker.remove(functionsName(row.ref));
     await this.deps.functionsStore.removeProject(row.ref);
-    // true: stop the rollback here
-    const purgeFailed = async (what: string): Promise<boolean> => {
-      if ((await this.deps.registry.get(row.ref))?.status === 'DELETING') {
-        log(`${row.ref}: could not purge Storage objects (${what}) and a delete was requested; stopping the rollback, the queued delete tears it down`);
-        return true;
-      }
-      console.error(`[provision] [LOUD] ${row.ref}: could not purge Storage objects (${what}); continuing the rollback, objects uploaded during the create may be left on the Storage volume`);
-      return false;
-    };
+    const keepData = (what: string): void =>
+      console.error(`[provision] [LOUD] ${row.ref}: could not purge Storage objects (${what}); keeping the Storage tenant and database, a delete of the project (or the next control-plane start) retries the purge`);
     if (row.storage !== 'off' && (await this.deps.storage.available())) {
       // hasTenant throws on an indeterminate answer (a 5xx, a proxy page): the teardown stops here, the project stays DELETING and the
       // delete is retried, instead of treating "could not ask" as "no tenant" and dropping the database under the object files
@@ -516,13 +506,13 @@ export class Provisioner {
           if (await this.deps.storage.hasTenant(row.ref)) await this.deps.storage.purgeObjects(row.ref, secrets.service_role_key);
         } catch (e) {
           if (!opts.bestEffort) throw e;
-          if (await purgeFailed(e instanceof Error ? e.message : String(e))) return;
+          return keepData(e instanceof Error ? e.message : String(e));
         }
       }
       await this.deps.storage.deleteTenant(row.ref);
     } else if (row.storage !== 'off' && opts.purgeObjects) {
       if (!opts.bestEffort) throw new Error('storage service unavailable; cannot purge objects, will retry');
-      if (await purgeFailed('storage service unavailable')) return;
+      return keepData('storage service unavailable');
     }
     if (row.realtime !== 'off' && (await this.deps.realtime.available())) await this.deps.realtime.deleteTenant(row.ref);
     if (row.pooler !== 'off' && (await this.deps.pooler.available())) await this.deps.pooler.deleteTenant(row.ref);

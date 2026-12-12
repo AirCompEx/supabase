@@ -27,23 +27,29 @@ function setup() {
   const removed: string[] = [];
   const row = { ref, name: 'n', status: 'DELETING', realtime: 'off', storage: 'shared', functions: 'off', pooler: 'off', secrets: Buffer.alloc(0) };
   const moves: string[] = [];
+  const swept: string[] = [];
   const deps = {
     cfg,
     registry: {
       get: async () => row,
       secretsOf: () => secrets,
       remove: async (r: string) => void removed.push(r),
-      setStatusIf: async (_r: string, from: string, to: string) => (moves.push(`${from}->${to}`), true),
+      setStatusIf: async (_r: string, from: string, to: string) => {
+        if (row.status !== from) return false;
+        row.status = to;
+        moves.push(`${from}->${to}`);
+        return true;
+      },
     },
     caddy: { removeRoute: async () => undefined },
     docker: { remove: async () => undefined },
     functionsStore: { removeProject: async () => undefined },
     storage: new StorageAdmin('k', 'localhost'),
-    realtime: { available: async () => false },
-    pooler: { available: async () => false },
+    realtime: { available: async () => true, deleteTenant: async () => void swept.push('realtime') },
+    pooler: { available: async () => true, deleteTenant: async () => void swept.push('pooler') },
     db: { admin: { query: async (s: string) => (sql.push(s), { rows: [], rowCount: 0 }) } },
   };
-  return { p: new Provisioner(deps as never), sql, removed, moves, row };
+  return { p: new Provisioner(deps as never), sql, removed, moves, swept, row };
 }
 
 beforeEach(() => {
@@ -83,8 +89,7 @@ describe('data rights: an indeterminate Storage tenant lookup never lets teardow
     expect(t.removed).toEqual([ref]);
   });
 
-  // B2: the route and the Storage tenant are live while a create runs, so its rollback purges objects too; but a failed create must
-  // not stay half-built because Storage cannot be asked
+  // B2: the route and the Storage tenant are live while a create runs, so its rollback purges objects too
   describe('rollback of a failed create purges Storage objects, best effort', () => {
     const failCreate = (t: ReturnType<typeof setup>) => {
       t.row.status = 'CREATING'; // a create in flight (the rollback is skipped when a delete was accepted meanwhile)
@@ -119,65 +124,52 @@ describe('data rights: an indeterminate Storage tenant lookup never lets teardow
       vi.restoreAllMocks();
     });
 
-    it('the purge FAILS: logged loudly, the tenant is still deleted, the database dropped, the row FAILED', async () => {
-      const err = vi.spyOn(console, 'error').mockImplementation(() => undefined);
-      answer = (m, p) => {
-        if (m === 'GET' && p === `/tenants/${ref}`) return json(200, { id: ref });
-        if (m === 'GET' && p === '/status') return json(200, {});
-        if (m === 'GET' && p === '/bucket') return json(500, { error: 'down' });
-        return json(200, {});
-      };
-      const t = setup();
-      await failCreate(t);
-      expect(err.mock.calls.some((c) => String(c[0]).includes('[LOUD]') && String(c[0]).includes('could not purge Storage objects'))).toBe(true);
-      expect(calls).toContain(`DELETE 5001 /tenants/${ref}`);
-      expect(t.sql.some((s) => /DROP DATABASE/.test(s))).toBe(true);
-      expect(t.moves).toEqual(['CREATING->FAILED']);
-      vi.restoreAllMocks();
-    });
+    // without a confirmed purge the tenant and database are the only way to reach the files later, whenever a DELETE shows up
+    const failures = [
+      ['the purge fails', '/bucket', 'bucket'],
+      ['the tenant lookup fails', `/tenants/${ref}`, 'storage tenant lookup'],
+      ['Storage is unavailable', '/status', 'storage service unavailable'],
+    ] as const;
+    const moments = ['no DELETE during the rollback', 'a DELETE accepted during the failing call', 'a DELETE accepted right after the failure'] as const;
 
-    it('the tenant LOOKUP fails: same outcome', async () => {
-      const err = vi.spyOn(console, 'error').mockImplementation(() => undefined);
-      answer = (m, p) => (m === 'GET' && p === `/tenants/${ref}` ? json(500, {}) : json(200, {}));
-      const t = setup();
-      await failCreate(t);
-      expect(err.mock.calls.some((c) => String(c[0]).includes('[LOUD]') && String(c[0]).includes('storage tenant lookup'))).toBe(true);
-      expect(calls).toContain(`DELETE 5001 /tenants/${ref}`);
-      expect(t.sql.some((s) => /DROP DATABASE/.test(s))).toBe(true);
-      expect(t.moves).toEqual(['CREATING->FAILED']);
-      vi.restoreAllMocks();
-    });
+    describe.each(failures)('%s', (_what, failing, reason) => {
+      it.each(moments)('%s: tenant and database are kept; a later delete purges, then removes everything', async (moment) => {
+        const t = setup();
+        t.row.realtime = 'shared';
+        t.row.pooler = 'shared';
+        const err = vi.spyOn(console, 'error').mockImplementation((msg) => {
+          if (moment === 'a DELETE accepted right after the failure' && String(msg).includes('[LOUD]')) t.row.status = 'DELETING';
+        });
+        let broken = true;
+        answer = (m, p) => {
+          if (broken && m === 'GET' && p === failing) {
+            if (moment === 'a DELETE accepted during the failing call') t.row.status = 'DELETING';
+            return json(500, {});
+          }
+          if (m === 'GET' && p === '/bucket') return json(200, [{ id: 'docs' }]);
+          return m === 'GET' && p === `/tenants/${ref}` ? json(200, { id: ref }) : json(200, {});
+        };
+        await failCreate(t);
 
-    it('Storage down altogether: loud log, the teardown still finishes', async () => {
-      const err = vi.spyOn(console, 'error').mockImplementation(() => undefined);
-      answer = () => json(500, {}); // /status fails: storage.available() is false
-      const t = setup();
-      await failCreate(t);
-      expect(err.mock.calls.some((c) => String(c[0]).includes('[LOUD]'))).toBe(true);
-      expect(t.sql.some((s) => /DROP DATABASE/.test(s))).toBe(true);
-      expect(t.moves).toEqual(['CREATING->FAILED']);
-      vi.restoreAllMocks();
-    });
+        const loud = err.mock.calls.map((c) => String(c[0])).filter((l) => l.includes('[LOUD]'));
+        expect(loud).toHaveLength(1);
+        expect(loud[0]).toContain(reason);
+        expect(loud[0]).toContain('keeping the Storage tenant and database');
+        expect(calls.some((c) => c.startsWith('DELETE'))).toBe(false);
+        expect(t.swept).toEqual([]);
+        expect(t.sql).toEqual([]);
+        expect(t.row.status).toBe(moment === 'no DELETE during the rollback' ? 'FAILED' : 'DELETING');
 
-    // the DELETE arrives after runCreate re-read the status, while the rollback is already purging
-    it.each([
-      ['the purge fails', '/bucket'],
-      ['the tenant lookup fails', `/tenants/${ref}`],
-      ['Storage is unavailable', '/status'],
-    ])('a DELETE accepted during the rollback and %s: the tenant and database are left to the queued delete', async (_what, failing) => {
-      vi.spyOn(console, 'error').mockImplementation(() => undefined);
-      const t = setup();
-      answer = (m, p) => {
-        if (m === 'GET' && p === failing) {
-          t.row.status = 'DELETING';
-          return json(500, {});
-        }
-        return m === 'GET' && p === `/tenants/${ref}` ? json(200, { id: ref }) : json(200, {});
-      };
-      await failCreate(t);
-      expect(calls.some((c) => c.startsWith('DELETE'))).toBe(false);
-      expect(t.sql.some((s) => /DROP DATABASE/.test(s))).toBe(false);
-      vi.restoreAllMocks();
+        broken = false;
+        calls.length = 0;
+        t.row.status = 'DELETING';
+        await t.p.runDelete(ref);
+        expect(calls.filter((c) => /bucket|DELETE \d+ \/tenants/.test(c))).toEqual(['GET 5000 /bucket', 'POST 5000 /bucket/docs/empty', 'DELETE 5000 /bucket/docs', `DELETE 5001 /tenants/${ref}`]);
+        expect(t.swept).toEqual(['realtime', 'pooler']);
+        expect(t.sql.some((q) => /DROP DATABASE/.test(q))).toBe(true);
+        expect(t.removed).toEqual([ref]);
+        vi.restoreAllMocks();
+      });
     });
 
     it('a DELETE (purgeObjects without bestEffort) still stops on the same failure', async () => {
